@@ -157,7 +157,7 @@ fn jump_split_left(
             r.is_spliced = true;
             extra.dp_max += (opt.a + opt.b) + ((opt.a + opt.b) >> 1);
         }
-    } else if candidates.len() > 1 && c.off > r.rs {
+    } else if c.off > r.rs {
         let first_len = (extra.cigar.0[0] >> 4) as i32;
         if first_len > l {
             extra.cigar.0[0] = ((first_len - l) as u32) << 4;
@@ -264,7 +264,7 @@ fn jump_split_right(
             r.is_spliced = true;
             extra.dp_max += (opt.a + opt.b) + ((opt.a + opt.b) >> 1);
         }
-    } else if candidates.len() > 1 && r.re > c.off {
+    } else if r.re > c.off {
         let last_idx = extra.cigar.0.len() - 1;
         let last_len = (extra.cigar.0[last_idx] >> 4) as i32;
         if last_len > l {
@@ -286,7 +286,7 @@ fn jump_check_left(mi: &MmIdx, qlen: i32, r: &AlignReg, ext: i32) -> bool {
     let Some(&cigar) = extra.cigar.0.first() else {
         return false;
     };
-    let clip = if !r.rev { r.qs } else { qlen - r.qe };
+    let clip = if !r.rev { qlen - r.qe } else { r.qs };
     let clen = if (cigar & 0xf) == 0 {
         (cigar >> 4) as i32
     } else {
@@ -302,7 +302,7 @@ fn jump_check_right(mi: &MmIdx, qlen: i32, r: &AlignReg, ext: i32) -> bool {
     let Some(&cigar) = extra.cigar.0.last() else {
         return false;
     };
-    let clip = if !r.rev { qlen - r.qe } else { r.qs };
+    let clip = if !r.rev { r.qs } else { qlen - r.qe };
     let clen = if (cigar & 0xf) == 0 {
         (cigar >> 4) as i32
     } else {
@@ -326,7 +326,7 @@ fn jumps_in_range(jumps: &[JumpEdge], st: i32, en: i32) -> &[JumpEdge] {
     if jumps.is_empty() {
         return &[];
     }
-    let start = jumps.partition_point(|j| j.off < st);
+    let start = jumps.partition_point(|j| j.off <= st);
     let end = jumps.partition_point(|j| j.off <= en);
     &jumps[start..end]
 }
@@ -440,6 +440,29 @@ mod tests {
         }
         jumps.sort_by_key(|j| (j.off, j.off2));
         JumpDb { jumps: vec![jumps] }
+    }
+
+    #[test]
+    fn test_jumps_in_range_excludes_lower_bound() {
+        let jumps = vec![
+            JumpEdge {
+                off: 10,
+                off2: 20,
+                cnt: 1,
+                strand: 1,
+                flag: JUNC_ANNO,
+            },
+            JumpEdge {
+                off: 12,
+                off2: 22,
+                cnt: 1,
+                strand: 1,
+                flag: JUNC_ANNO,
+            },
+        ];
+
+        let got = jumps_in_range(&jumps, 10, 12);
+        assert_eq!(got, &jumps[1..2]);
     }
 
     #[test]
@@ -595,5 +618,129 @@ mod tests {
         assert_eq!(r.rs, 39);
         assert!(!r.is_spliced);
         assert_eq!(r.extra.as_ref().unwrap().cigar.0, vec![29u32 << 4]);
+    }
+
+    #[test]
+    fn test_jump_split_left_trims_single_candidate_below_min_match() {
+        let mut mi = MmIdx::build_from_str(
+            5,
+            3,
+            false,
+            14,
+            &[b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAACCCCCCCCTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT" as &[u8]],
+            Some(&["chr1"]),
+        )
+        .unwrap();
+        mi.jump_db = Some(anno_jump_db(&[(39, 29, 1)]));
+
+        let mut r = AlignReg::default();
+        r.rid = 0;
+        r.rs = 38;
+        r.re = 68;
+        r.qs = 5;
+        r.qe = 35;
+        r.mlen = 30;
+        r.blen = 30;
+        let mut extra = AlignExtra::default();
+        extra.cigar = Cigar(vec![30u32 << 4]);
+        r.extra = Some(Box::new(extra));
+
+        let mut opt = MapOpt::default();
+        opt.jump_min_match = 10;
+        let mut qseq = vec![0u8; 6];
+        qseq.extend(std::iter::repeat(3u8).take(29));
+        jump_split(&mi, &opt, 35, &qseq, &mut r, 0);
+
+        assert_eq!(r.qs, 6);
+        assert_eq!(r.rs, 39);
+        assert!(!r.is_spliced);
+        assert_eq!(r.extra.as_ref().unwrap().cigar.0, vec![29u32 << 4]);
+    }
+
+    #[test]
+    fn test_jump_split_right_trims_single_candidate_below_min_match() {
+        let mut mi = MmIdx::build_from_str(
+            5,
+            3,
+            false,
+            14,
+            &[b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAACCCCCCCCTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT" as &[u8]],
+            Some(&["chr1"]),
+        )
+        .unwrap();
+        mi.jump_db = Some(anno_jump_db(&[(29, 39, 1)]));
+
+        let mut r = AlignReg::default();
+        r.rid = 0;
+        r.rs = 0;
+        r.re = 30;
+        r.qs = 0;
+        r.qe = 30;
+        r.mlen = 30;
+        r.blen = 30;
+        let mut extra = AlignExtra::default();
+        extra.cigar = Cigar(vec![30u32 << 4]);
+        r.extra = Some(Box::new(extra));
+
+        let mut opt = MapOpt::default();
+        opt.jump_min_match = 10;
+        let mut qseq = vec![0u8; 29];
+        qseq.extend(std::iter::repeat(3u8).take(6));
+        jump_split(&mi, &opt, 35, &qseq, &mut r, 0);
+
+        assert_eq!(r.qe, 29);
+        assert_eq!(r.re, 29);
+        assert!(!r.is_spliced);
+        assert_eq!(r.extra.as_ref().unwrap().cigar.0, vec![29u32 << 4]);
+    }
+
+    #[test]
+    fn test_jump_check_left_uses_c_orientation_clip() {
+        let mi = MmIdx::build_from_str(
+            5,
+            3,
+            false,
+            14,
+            &[b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" as &[u8]],
+            Some(&["chr1"]),
+        )
+        .unwrap();
+
+        let mut r = AlignReg::default();
+        r.rid = 0;
+        r.rs = 10;
+        r.re = 40;
+        r.qs = 0;
+        r.qe = 40;
+        let mut extra = AlignExtra::default();
+        extra.cigar = Cigar(vec![30u32 << 4]);
+        r.extra = Some(Box::new(extra));
+
+        assert!(!jump_check_left(&mi, 60, &r, 25));
+    }
+
+    #[test]
+    fn test_jump_check_right_uses_c_orientation_clip() {
+        let mi = MmIdx::build_from_str(
+            5,
+            3,
+            false,
+            14,
+            &[b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" as &[u8]],
+            Some(&["chr1"]),
+        )
+        .unwrap();
+
+        let mut r = AlignReg::default();
+        r.rid = 0;
+        r.rs = 20;
+        r.re = 54;
+        r.qs = 12;
+        r.qe = 46;
+        let mut extra = AlignExtra::default();
+        extra.cigar = Cigar(vec![34u32 << 4]);
+        r.extra = Some(Box::new(extra));
+
+        assert!(!jump_check_right(&mi, 46, &r, 25));
     }
 }

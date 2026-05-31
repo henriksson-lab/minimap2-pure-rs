@@ -72,7 +72,7 @@ pub fn pair(
     }
 
     // Sort by key
-    entries.sort_unstable_by_key(|e| e.key);
+    entries.sort_by_key(|e| e.key);
 
     // Find best concordant pair
     let n = entries.len();
@@ -136,7 +136,8 @@ pub fn pair(
         }
     }
 
-    if pair_scores.is_empty() || max_score < 0 {
+    if pair_scores.is_empty() || max_score <= 0 {
+        set_pe_thru(qlens, n_regs, regs);
         return;
     }
     radix_sort_u64(&mut pair_scores);
@@ -294,7 +295,7 @@ pub fn select_sub_multi(
         0
     };
     let mut n_2nd = 0i32;
-    let mut k = 0usize;
+    let mut keep = vec![false; n];
 
     for i in 0..n {
         let mut to_keep = false;
@@ -330,13 +331,19 @@ pub fn select_sub_multi(
                 n_2nd += 1;
             }
         }
-        if to_keep {
+        keep[i] = to_keep;
+    }
+
+    let mut k = 0usize;
+    for i in 0..n {
+        if keep[i] {
             if k != i {
                 regs[k] = regs[i].clone();
             }
             k += 1;
         }
     }
+
     let changed = k != n;
     regs.truncate(k);
     *n_regs = regs.len();
@@ -348,11 +355,168 @@ pub fn select_sub_multi(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::AlignExtra;
+
+    fn test_reg(id: i32, parent: i32, score: i32) -> AlignReg {
+        AlignReg {
+            id,
+            parent,
+            score,
+            qs: id * 10,
+            qe: id * 10 + 5,
+            rs: id * 20,
+            re: id * 20 + 5,
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn test_pair_no_crash_empty() {
         let mut n_regs = [0usize, 0usize];
         let mut regs: Vec<Vec<AlignReg>> = vec![Vec::new(), Vec::new()];
         pair(800, 33, 0, 2, &[150, 150], &mut n_regs, &mut regs);
+    }
+
+    #[test]
+    fn test_pair_sets_pe_thru_even_when_no_concordant_pair_score() {
+        let mut left = AlignReg {
+            id: 0,
+            parent: 0,
+            rid: 0,
+            rs: 10,
+            re: 30,
+            qs: 0,
+            qe: 20,
+            extra: Some(Box::new(AlignExtra::default())),
+            ..Default::default()
+        };
+        left.extra.as_mut().unwrap().dp_max = 20;
+        let mut right = AlignReg {
+            id: 0,
+            parent: 0,
+            rid: 0,
+            rs: 11,
+            re: 31,
+            qs: 0,
+            qe: 20,
+            extra: Some(Box::new(AlignExtra::default())),
+            ..Default::default()
+        };
+        right.extra.as_mut().unwrap().dp_max = 20;
+        let mut regs = vec![vec![left], vec![right]];
+        let mut n_regs = [1usize, 1usize];
+
+        pair(-100, 0, 0, 2, &[20, 20], &mut n_regs, &mut regs);
+
+        assert!(regs[0][0].pe_thru);
+        assert!(regs[1][0].pe_thru);
+    }
+
+    #[test]
+    fn test_pair_ignores_zero_packed_pair_score() {
+        let mut left = AlignReg {
+            id: 0,
+            parent: 0,
+            rid: 0,
+            rs: 10,
+            re: 30,
+            qs: 1,
+            qe: 19,
+            rev: false,
+            extra: Some(Box::new(AlignExtra::default())),
+            ..Default::default()
+        };
+        left.extra.as_mut().unwrap().dp_max = 0;
+        let mut right = AlignReg {
+            id: 0,
+            parent: 0,
+            rid: 0,
+            rs: 40,
+            re: 60,
+            qs: 1,
+            qe: 19,
+            rev: false,
+            extra: Some(Box::new(AlignExtra::default())),
+            ..Default::default()
+        };
+        right.extra.as_mut().unwrap().dp_max = 0;
+        let mut regs = vec![vec![left], vec![right]];
+        let mut n_regs = [1usize, 1usize];
+
+        pair(100, 0, 0, 2, &[20, 20], &mut n_regs, &mut regs);
+
+        assert!(!regs[0][0].proper_frag);
+        assert!(!regs[1][0].proper_frag);
+        assert!(!regs[0][0].pe_thru);
+        assert!(!regs[1][0].pe_thru);
+    }
+
+    #[test]
+    fn test_pair_lifted_secondary_keeps_sam_primary_even_with_earlier_primary() {
+        fn reg(id: i32, parent: i32, rs: i32, re: i32, dp: i32, sam_pri: bool) -> AlignReg {
+            let mut r = AlignReg {
+                id,
+                parent,
+                rid: 0,
+                rs,
+                re,
+                qs: 0,
+                qe: 20,
+                score: dp,
+                score0: dp,
+                mapq: 20,
+                sam_pri,
+                extra: Some(Box::new(AlignExtra::default())),
+                ..Default::default()
+            };
+            r.extra.as_mut().unwrap().dp_max = dp;
+            r
+        }
+
+        let mut regs = vec![
+            vec![
+                reg(0, 0, 1_000, 1_020, 10, true),
+                reg(1, 2, 100, 120, 100, false),
+                reg(2, 2, 500, 520, 20, false),
+            ],
+            vec![
+                reg(0, 0, 2_000, 2_020, 10, true),
+                reg(1, 2, 150, 170, 100, false),
+                reg(2, 2, 600, 620, 20, false),
+            ],
+        ];
+        let mut n_regs = [3usize, 3usize];
+
+        pair(100, 0, 6, 2, &[20, 20], &mut n_regs, &mut regs);
+
+        for seg in &regs {
+            assert!(seg[1].proper_frag);
+            assert_eq!(seg[1].parent, 1);
+            assert_eq!(seg[2].parent, 1);
+            assert!(seg[1].sam_pri);
+            assert!(!seg[0].sam_pri);
+            assert!(!seg[2].sam_pri);
+        }
+    }
+
+    #[test]
+    fn test_select_sub_multi_uses_original_parent_indices_while_filtering() {
+        let mut regs = vec![
+            test_reg(0, 0, 100),
+            test_reg(1, 0, 1),
+            test_reg(2, 2, 100),
+            test_reg(3, 3, 1000),
+            test_reg(4, 2, 200),
+        ];
+        let mut n_regs = regs.len();
+
+        select_sub_multi(0.5, 0.5, 0.5, 0, 0, 10, 1, &[100], &mut n_regs, &mut regs);
+
+        assert_eq!(n_regs, 4);
+        assert_eq!(
+            regs.iter().map(|r| r.score).collect::<Vec<_>>(),
+            vec![100, 100, 1000, 200]
+        );
+        assert_eq!(regs[3].parent, 1);
     }
 }

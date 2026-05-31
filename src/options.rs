@@ -452,9 +452,6 @@ pub fn check_opt(io: &IdxOpt, mo: &MapOpt) -> Result<(), String> {
     if mo.flag.contains(MapFlags::CIGAR) && io.flag.contains(IdxFlags::NO_SEQ) {
         return Err("CIGAR/SAM/cs/MD output requires target sequences in the index".into());
     }
-    if mo.flag.contains(MapFlags::QSTRAND) && mo.flag.contains(MapFlags::CIGAR) {
-        return Err("--qstrand is currently supported for PAF without CIGAR/SAM only".into());
-    }
     if mo.best_n < 0 {
         return Err("-N must be no less than 0".into());
     }

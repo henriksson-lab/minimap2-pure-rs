@@ -2233,9 +2233,17 @@ pub fn ksw_extd2_dispatch(
         let with_cigar = !flag.contains(KswFlags::SCORE_ONLY);
         if has_sse41() {
             return unsafe {
-                // Keep the AVX2 variant available for direct test coverage, but do not
-                // dispatch to it by default until its extd2 output is proven identical to C.
-                if with_cigar {
+                if has_avx2() {
+                    if with_cigar {
+                        extd2_sse41_avx2::<true>(
+                            query, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag,
+                        )
+                    } else {
+                        extd2_sse41_avx2::<false>(
+                            query, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag,
+                        )
+                    }
+                } else if with_cigar {
                     extd2_sse41_only::<true>(
                         query, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag,
                     )

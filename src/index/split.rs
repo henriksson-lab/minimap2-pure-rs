@@ -4,7 +4,7 @@ use crate::hit;
 use crate::options::MapOpt;
 use crate::types::{AlignExtra, AlignReg, Cigar, IdxSeq};
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
@@ -66,16 +66,15 @@ pub fn create_split_tmp(prefix: &str, part: usize, mi: &MmIdx) -> io::Result<Fil
 /// # Parameters
 /// * `reader` - source reader positioned at the start of a split-part file
 pub fn read_split_header<R: Read>(reader: &mut R) -> io::Result<SplitPartHeader> {
-    let mut reader = BufReader::new(reader);
-    let k = read_u32(&mut reader)?;
-    let n_seq = read_u32(&mut reader)?;
+    let k = read_u32(reader)?;
+    let n_seq = read_u32(reader)?;
     let mut seqs = Vec::with_capacity(n_seq as usize);
     let mut offset = 0u64;
     for _ in 0..n_seq {
-        let name_len = read_u32(&mut reader)? as usize;
+        let name_len = read_u32(reader)? as usize;
         let mut name = vec![0u8; name_len];
         reader.read_exact(&mut name)?;
-        let len = read_u32(&mut reader)?;
+        let len = read_u32(reader)?;
         seqs.push(IdxSeq {
             name: String::from_utf8_lossy(&name).into_owned(),
             offset,
@@ -180,7 +179,7 @@ pub fn merge_split_query_records(
 ) -> SplitQueryRecord {
     let mut merged = SplitQueryRecord::default();
     let rep_len_for_mapq = records.iter().map(|r| r.rep_len).max().unwrap_or(0);
-    merged.rep_len = 0;
+    merged.rep_len = rep_len_for_mapq;
     merged.frag_gap = records.first().map(|r| r.frag_gap).unwrap_or(0);
     for (part, record) in records.iter().enumerate() {
         let rid_shift = rid_shifts.get(part).copied().unwrap_or(0) as i32;
@@ -421,6 +420,28 @@ mod tests {
     }
 
     #[test]
+    fn test_split_header_reader_leaves_query_record_positioned() {
+        let mi = MmIdx::build_from_str(5, 4, false, 10, &[b"ACGTACGT" as &[u8]], Some(&["seq1"]))
+            .unwrap();
+        let record = SplitQueryRecord {
+            n_reg: 0,
+            rep_len: 11,
+            frag_gap: 22,
+            regs: Vec::new(),
+        };
+        let mut buf = Vec::new();
+        write_split_header(&mut buf, &mi).unwrap();
+        write_split_query_record(&mut buf, &record, false).unwrap();
+
+        let mut cursor = std::io::Cursor::new(buf);
+        let header = read_split_header(&mut cursor).unwrap();
+        let decoded = read_split_query_record(&mut cursor, false).unwrap();
+        assert_eq!(header.seqs.len(), 1);
+        assert_eq!(decoded.rep_len, 11);
+        assert_eq!(decoded.frag_gap, 22);
+    }
+
+    #[test]
     fn test_split_query_record_roundtrip() {
         let mut r = AlignReg::default();
         r.id = 3;
@@ -504,7 +525,7 @@ mod tests {
         let merged = merge_split_query_records(&records, &[0, 5], &opt, 15, 100);
 
         assert_eq!(merged.n_reg, 2);
-        assert_eq!(merged.rep_len, 0);
+        assert_eq!(merged.rep_len, 7);
         assert!(merged.regs.iter().any(|r| r.rid == 5));
         assert_eq!(merged.regs[0].id, 0);
         assert!(merged.regs[0].mapq <= 60);

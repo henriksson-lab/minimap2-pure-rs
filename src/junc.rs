@@ -13,6 +13,7 @@ use std::io::{self, BufRead, BufReader, Cursor, Read};
 pub struct JuncIntv {
     pub st: i32,
     pub en: i32,
+    pub cnt: i32,
     pub strand: i8, // 1 = +, 2 = -, 0 = unknown
 }
 
@@ -85,26 +86,64 @@ impl JuncDb {
 }
 
 fn open_maybe_gzip(path: &str) -> io::Result<Box<dyn BufRead>> {
-    let mut file = File::open(path)?;
+    let raw: Box<dyn Read> = if path == "-" {
+        Box::new(io::stdin())
+    } else {
+        Box::new(File::open(path)?)
+    };
     let mut prefix = [0u8; 2];
-    let n = file.read(&mut prefix)?;
+    let mut raw = BufReader::new(raw);
+    let n = raw.read(&mut prefix)?;
     let head = Cursor::new(prefix[..n].to_vec());
     let reader: Box<dyn Read> = if n == 2 && prefix == [0x1f, 0x8b] {
-        Box::new(GzDecoder::new(head.chain(file)))
+        Box::new(GzDecoder::new(head.chain(raw)))
     } else {
-        Box::new(head.chain(file))
+        Box::new(head.chain(raw))
     };
     Ok(Box::new(BufReader::new(reader)))
 }
 
+fn parse_c_atol(s: &str) -> i32 {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut sign = 1i64;
+    if i < bytes.len() {
+        if bytes[i] == b'-' {
+            sign = -1;
+            i += 1;
+        } else if bytes[i] == b'+' {
+            i += 1;
+        }
+    }
+    let mut val = 0i64;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        val = val
+            .saturating_mul(10)
+            .saturating_add((bytes[i] - b'0') as i64);
+        i += 1;
+    }
+    (val.saturating_mul(sign)).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
 fn parse_i32(s: Option<&&str>) -> Option<i32> {
-    s?.parse().ok()
+    Some(parse_c_atol(s?))
+}
+
+fn parse_block_count(s: &str) -> Option<usize> {
+    let first = s.as_bytes().first()?;
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    Some(parse_c_atol(s).max(0) as usize)
 }
 
 fn parse_strand(s: Option<&&str>) -> i8 {
-    match s.copied() {
-        Some("+") => 1,
-        Some("-") => 2,
+    match s.and_then(|s| s.as_bytes().first()).copied() {
+        Some(b'+') => 1,
+        Some(b'-') => 2,
         _ => 0,
     }
 }
@@ -112,7 +151,7 @@ fn parse_strand(s: Option<&&str>) -> i8 {
 fn parse_comma_i32s(s: &str) -> Vec<i32> {
     s.split(',')
         .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse().ok())
+        .map(parse_c_atol)
         .collect()
 }
 
@@ -129,7 +168,6 @@ fn read_bed_intervals(
 
     for line in reader.lines() {
         let line = line?;
-        let line = line.trim();
         if line.is_empty()
             || line.starts_with('#')
             || line.starts_with("track")
@@ -153,11 +191,18 @@ fn read_bed_intervals(
         if chrom_start < 0 || chrom_end <= chrom_start {
             continue;
         }
-        if min_sc >= 0 {
-            let score = fields
-                .get(4)
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(0);
+        if min_sc > 0 {
+            let score = fields.get(4).map_or(0, |s| {
+                if s.as_bytes()
+                    .first()
+                    .map(|b| b.is_ascii_digit())
+                    .unwrap_or(false)
+                {
+                    parse_c_atol(s)
+                } else {
+                    -1
+                }
+            });
             if score < min_sc {
                 continue;
             }
@@ -169,7 +214,7 @@ fn read_bed_intervals(
         let strand = parse_strand(fields.get(5));
 
         if read_junc && fields.len() >= 12 {
-            if let Some(block_count) = fields.get(9).and_then(|s| s.parse::<usize>().ok()) {
+            if let Some(block_count) = fields.get(9).and_then(|s| parse_block_count(s)) {
                 let block_sizes = parse_comma_i32s(fields[10]);
                 let block_starts = parse_comma_i32s(fields[11]);
                 if block_count >= 2
@@ -183,6 +228,7 @@ fn read_bed_intervals(
                             per_ref[rid as usize].push(JuncIntv {
                                 st: junc_start,
                                 en: junc_end,
+                                cnt: 1,
                                 strand,
                             });
                         }
@@ -195,13 +241,24 @@ fn read_bed_intervals(
         per_ref[rid as usize].push(JuncIntv {
             st: chrom_start,
             en: chrom_end,
+            cnt: 1,
             strand,
         });
     }
 
     for juncs in &mut per_ref {
-        juncs.sort_by_key(|j| (j.st, j.en, j.strand));
-        juncs.dedup_by(|a, b| a.st == b.st && a.en == b.en && a.strand == b.strand);
+        juncs.sort_by_key(|j| (j.st, j.en));
+        let mut merged: Vec<JuncIntv> = Vec::with_capacity(juncs.len());
+        for junc in juncs.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if last.st == junc.st && last.en == junc.en {
+                    last.cnt += junc.cnt;
+                    continue;
+                }
+            }
+            merged.push(junc);
+        }
+        *juncs = merged;
     }
     Ok(per_ref)
 }
@@ -237,9 +294,6 @@ fn merge_jump_edges(edges: &mut Vec<JumpEdge>) {
             if last.off == edge.off && last.off2 == edge.off2 {
                 last.cnt += edge.cnt;
                 last.flag |= edge.flag;
-                if last.strand == 0 {
-                    last.strand = edge.strand;
-                }
                 continue;
             }
         }
@@ -277,14 +331,14 @@ pub fn read_jump_bed(mi: &mut MmIdx, path: &str, flag: u16, min_sc: i32) -> io::
             db.jumps[rid].push(JumpEdge {
                 off: j.st,
                 off2: j.en,
-                cnt: 1,
+                cnt: j.cnt,
                 strand,
                 flag,
             });
             db.jumps[rid].push(JumpEdge {
                 off: j.en,
                 off2: j.st,
-                cnt: 1,
+                cnt: j.cnt,
                 strand,
                 flag,
             });
@@ -339,6 +393,7 @@ mod tests {
         assert_eq!(n, 1);
         let j = &mi.junc_db.as_ref().unwrap().juncs[0][0];
         assert_eq!((j.st, j.en, j.strand), (10, 30, 1));
+        assert_eq!(j.cnt, 1);
     }
 
     #[test]
@@ -353,6 +408,41 @@ mod tests {
         assert_eq!(n, 1);
         let j = &mi.junc_db.as_ref().unwrap().juncs[0][0];
         assert_eq!((j.st, j.en, j.strand), (12, 34, 2));
+        assert_eq!(j.cnt, 1);
+    }
+
+    #[test]
+    fn test_read_junc_bed_preserves_duplicate_interval_count() {
+        let mut mi = build_test_idx();
+
+        let mut bed = tempfile::NamedTempFile::new().unwrap();
+        writeln!(bed, "chr1\t0\t50\tjunc1\t100\t+\t0\t50\t0\t2\t10,10\t0,30").unwrap();
+        writeln!(bed, "chr1\t0\t50\tjunc2\t100\t+\t0\t50\t0\t2\t10,10\t0,30").unwrap();
+        bed.flush().unwrap();
+
+        let n = read_junc_bed(&mut mi, bed.path().to_str().unwrap()).unwrap();
+        assert_eq!(n, 1);
+        let juncs = &mi.junc_db.as_ref().unwrap().juncs[0];
+        assert_eq!(juncs.len(), 1);
+        assert_eq!((juncs[0].st, juncs[0].en, juncs[0].strand), (10, 30, 1));
+        assert_eq!(juncs[0].cnt, 2);
+    }
+
+    #[test]
+    fn test_read_junc_bed_merges_duplicate_interval_across_strands() {
+        let mut mi = build_test_idx();
+
+        let mut bed = tempfile::NamedTempFile::new().unwrap();
+        writeln!(bed, "chr1\t0\t50\tjunc1\t100\t+\t0\t50\t0\t2\t10,10\t0,30").unwrap();
+        writeln!(bed, "chr1\t0\t50\tjunc2\t100\t-\t0\t50\t0\t2\t10,10\t0,30").unwrap();
+        bed.flush().unwrap();
+
+        let n = read_junc_bed(&mut mi, bed.path().to_str().unwrap()).unwrap();
+        assert_eq!(n, 1);
+        let juncs = &mi.junc_db.as_ref().unwrap().juncs[0];
+        assert_eq!(juncs.len(), 1);
+        assert_eq!((juncs[0].st, juncs[0].en, juncs[0].strand), (10, 30, 1));
+        assert_eq!(juncs[0].cnt, 2);
     }
 
     #[test]
@@ -372,6 +462,7 @@ mod tests {
         assert_eq!(n, 1);
         let j = &mi.junc_db.as_ref().unwrap().juncs[0][0];
         assert_eq!((j.st, j.en, j.strand), (10, 30, 1));
+        assert_eq!(j.cnt, 1);
     }
 
     #[test]
@@ -380,6 +471,7 @@ mod tests {
             juncs: vec![vec![JuncIntv {
                 st: 12,
                 en: 34,
+                cnt: 1,
                 strand: 2,
             }]],
         };
@@ -394,6 +486,7 @@ mod tests {
             juncs: vec![vec![JuncIntv {
                 st: 12,
                 en: 34,
+                cnt: 1,
                 strand: 0,
             }]],
         };
@@ -407,6 +500,7 @@ mod tests {
             juncs: vec![vec![JuncIntv {
                 st: 12,
                 en: 34,
+                cnt: 1,
                 strand: 1,
             }]],
         };
@@ -468,5 +562,132 @@ mod tests {
         assert_eq!(jumps[0].flag, JUNC_ANNO | JUNC_MISC);
         assert_eq!(jumps[1].cnt, 2);
         assert_eq!(jumps[1].flag, JUNC_ANNO | JUNC_MISC);
+    }
+
+    #[test]
+    fn test_read_jump_bed_uses_duplicate_interval_count() {
+        let mut mi = build_test_idx();
+
+        let mut bed = tempfile::NamedTempFile::new().unwrap();
+        writeln!(bed, "chr1\t0\t50\tjunc1\t100\t+\t0\t50\t0\t2\t10,10\t0,30").unwrap();
+        writeln!(bed, "chr1\t0\t50\tjunc2\t100\t+\t0\t50\t0\t2\t10,10\t0,30").unwrap();
+        bed.flush().unwrap();
+
+        let n = read_jump_bed(&mut mi, bed.path().to_str().unwrap(), JUNC_ANNO, -1).unwrap();
+        assert_eq!(n, 2);
+        let jumps = &mi.jump_db.as_ref().unwrap().jumps[0];
+        assert_eq!(jumps[0].cnt, 2);
+        assert_eq!(jumps[1].cnt, 2);
+    }
+
+    #[test]
+    fn test_read_jump_bed_min_score_zero_does_not_filter() {
+        let mut mi = build_test_idx();
+
+        let mut bed = tempfile::NamedTempFile::new().unwrap();
+        writeln!(bed, "chr1\t0\t50\tjunc1\t-1\t+\t0\t50\t0\t2\t10,10\t0,30").unwrap();
+        bed.flush().unwrap();
+
+        let n = read_jump_bed(&mut mi, bed.path().to_str().unwrap(), JUNC_MISC, 0).unwrap();
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn test_bed_parser_accepts_c_atol_numeric_prefixes() {
+        let mut mi = build_test_idx();
+
+        let mut bed = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            bed,
+            "chr1\t0bp\t50bp\tjunc1\t12score\t+\t0\t50\t0\t2blocks\t10bp,10bp\t0bp,30bp"
+        )
+        .unwrap();
+        bed.flush().unwrap();
+
+        let n = read_jump_bed(&mut mi, bed.path().to_str().unwrap(), JUNC_MISC, 10).unwrap();
+        assert_eq!(n, 2);
+        let jumps = &mi.jump_db.as_ref().unwrap().jumps[0];
+        assert_eq!((jumps[0].off, jumps[0].off2), (10, 30));
+        assert_eq!((jumps[1].off, jumps[1].off2), (30, 10));
+    }
+
+    #[test]
+    fn test_bed_parser_treats_non_numeric_score_as_minus_one() {
+        let mut mi = build_test_idx();
+
+        let mut bed = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            bed,
+            "chr1\t0\t50\tjunc1\tscore12\t+\t0\t50\t0\t2\t10,10\t0,30"
+        )
+        .unwrap();
+        bed.flush().unwrap();
+
+        let n = read_jump_bed(&mut mi, bed.path().to_str().unwrap(), JUNC_MISC, 1).unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn test_bed_parser_uses_first_strand_byte_like_c() {
+        let mut mi = build_test_idx();
+
+        let mut bed = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            bed,
+            "chr1\t0\t50\tjunc1\t100\t-extra\t0\t50\t0\t2\t10,10\t0,30"
+        )
+        .unwrap();
+        bed.flush().unwrap();
+
+        let n = read_junc_bed(&mut mi, bed.path().to_str().unwrap()).unwrap();
+        assert_eq!(n, 1);
+        let juncs = &mi.junc_db.as_ref().unwrap().juncs[0];
+        assert_eq!(juncs.len(), 1);
+        assert_eq!((juncs[0].st, juncs[0].en, juncs[0].strand), (10, 30, 2));
+    }
+
+    #[test]
+    fn test_bed_parser_does_not_trim_leading_contig_whitespace() {
+        let mut mi = build_test_idx();
+
+        let mut bed = tempfile::NamedTempFile::new().unwrap();
+        writeln!(bed, " chr1\t0\t50\tjunc1\t100\t+\t0\t50\t0\t2\t10,10\t0,30").unwrap();
+        writeln!(
+            bed,
+            "\tchr1\t0\t50\tjunc1\t100\t+\t0\t50\t0\t2\t10,10\t0,30"
+        )
+        .unwrap();
+        writeln!(bed, "chr1\t0\t50\tjunc1\t100\t+\t0\t50\t0\t2\t10,10\t0,30").unwrap();
+        bed.flush().unwrap();
+
+        let n = read_jump_bed(&mut mi, bed.path().to_str().unwrap(), JUNC_ANNO, -1).unwrap();
+        assert_eq!(n, 2);
+        let jumps = &mi.jump_db.as_ref().unwrap().jumps[0];
+        assert_eq!(jumps[0].cnt, 1);
+        assert_eq!(jumps[1].cnt, 1);
+    }
+
+    #[test]
+    fn test_read_jump_bed_merge_preserves_first_strand() {
+        let mut mi = build_test_idx();
+
+        let mut unknown = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            unknown,
+            "chr1\t0\t50\tjunc1\t100\t.\t0\t50\t0\t2\t10,10\t0,30"
+        )
+        .unwrap();
+        unknown.flush().unwrap();
+        read_jump_bed(&mut mi, unknown.path().to_str().unwrap(), JUNC_ANNO, -1).unwrap();
+
+        let mut plus = tempfile::NamedTempFile::new().unwrap();
+        writeln!(plus, "chr1\t0\t50\tjunc1\t100\t+\t0\t50\t0\t2\t10,10\t0,30").unwrap();
+        plus.flush().unwrap();
+        read_jump_bed(&mut mi, plus.path().to_str().unwrap(), JUNC_MISC, -1).unwrap();
+
+        let jumps = &mi.jump_db.as_ref().unwrap().jumps[0];
+        assert_eq!(jumps.len(), 2);
+        assert_eq!(jumps[0].strand, 0);
+        assert_eq!(jumps[1].strand, 0);
     }
 }

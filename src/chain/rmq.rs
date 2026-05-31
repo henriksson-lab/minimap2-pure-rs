@@ -39,7 +39,12 @@ impl RmqTree {
         match (a, b) {
             (None, x) | (x, None) => x,
             (Some(x), Some(y)) => {
-                if y.pri < x.pri {
+                // KRMQ's lc_elem_lt2() is a strict priority comparison. On
+                // equal priority, subtree-update order can keep a later keyed
+                // candidate instead of the current node. Make that tie-break
+                // explicit so segment-tree query chunk order does not decide
+                // the predecessor.
+                if y.pri < x.pri || (y.pri == x.pri && (y.y, y.i) > (x.y, x.i)) {
                     Some(y)
                 } else {
                     Some(x)
@@ -104,7 +109,7 @@ impl RmqTree {
             }
             if r & 1 == 1 {
                 r -= 1;
-                best = Self::better(self.seg[r], best);
+                best = Self::better(best, self.seg[r]);
             }
             l >>= 1;
             r >>= 1;
@@ -360,5 +365,17 @@ mod tests {
         tree.remove(20, 1);
         let best = tree.rmq(0, 40);
         assert_eq!(best, Some((30, 2))); // pri=-150 is now the minimum
+    }
+
+    #[test]
+    fn test_rmq_tree_equal_priority_uses_later_candidate() {
+        let mut tree = RmqTree::new(&[(10, 0), (20, 1), (30, 2), (40, 3)]);
+        tree.insert(10, 0, -100.0);
+        tree.insert(20, 1, -100.0);
+        tree.insert(30, 2, -100.0);
+        tree.insert(40, 3, -100.0);
+
+        let best = tree.rmq(0, 41);
+        assert_eq!(best, Some((40, 3)));
     }
 }

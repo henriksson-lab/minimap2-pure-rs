@@ -8,6 +8,7 @@ use crate::options::{self, MapOpt};
 use crate::pe;
 use crate::seq;
 use rayon::prelude::*;
+use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 
 fn add_rg_tag(line: &mut String, rg_id: Option<&str>) {
@@ -26,6 +27,103 @@ fn add_rg_tag(line: &mut String, rg_id: Option<&str>) {
         }
     }
     line.push_str(&tag);
+}
+
+fn warn_unequal_pair_files() {
+    eprintln!(
+        "[W::mm_bseq_read_frag2]\x1b[1;31m query files have different number of records; extra records skipped.\x1b[0m"
+    );
+}
+
+fn read_two_file_pair_batch(
+    fp1: &mut BseqFile,
+    fp2: &mut BseqFile,
+    chunk_size: i64,
+) -> io::Result<Vec<(BseqRecord, BseqRecord)>> {
+    let mut pairs = Vec::new();
+    let mut total_len = 0i64;
+    loop {
+        let r1 = fp1.read_record()?;
+        let r2 = fp2.read_record()?;
+        match (r1, r2) {
+            (Some(rec1), Some(rec2)) => {
+                total_len += rec1.l_seq as i64 + rec2.l_seq as i64;
+                pairs.push((rec1, rec2));
+                if total_len >= chunk_size {
+                    break;
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                warn_unequal_pair_files();
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    Ok(pairs)
+}
+
+fn read_multi_file_fragment_batch(
+    fps: &mut [BseqFile],
+    chunk_size: i64,
+    with_qual: bool,
+) -> io::Result<Vec<Fragment>> {
+    let mut records_flat = Vec::new();
+    let mut total_len = 0i64;
+    if fps.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    loop {
+        let mut n_read = 0usize;
+        let mut row = Vec::with_capacity(fps.len());
+        for fp in fps.iter_mut() {
+            if let Some(mut rec) = fp.read_record()? {
+                if !with_qual {
+                    rec.qual.clear();
+                }
+                row.push(rec);
+                n_read += 1;
+            }
+        }
+
+        if n_read < fps.len() {
+            if n_read > 0 {
+                warn_unequal_pair_files();
+            }
+            break;
+        }
+
+        for rec in row {
+            total_len += rec.l_seq as i64;
+            records_flat.push(rec);
+        }
+
+        if total_len >= chunk_size {
+            break;
+        }
+    }
+
+    let mut fragments = Vec::new();
+    let mut current: Vec<BseqRecord> = Vec::new();
+    for rec in records_flat {
+        if current
+            .last()
+            .is_some_and(|prev| seq::qname_same(prev.name.as_bytes(), rec.name.as_bytes()))
+        {
+            current.push(rec);
+        } else {
+            if !current.is_empty() {
+                fragments.push(Fragment { records: current });
+            }
+            current = vec![rec];
+        }
+    }
+    if !current.is_empty() {
+        fragments.push(Fragment { records: current });
+    }
+
+    Ok(fragments)
 }
 
 /// Map a FASTA/FASTQ(.gz) file against the index and write PAF to stdout.
@@ -160,13 +258,39 @@ pub fn map_file_sam(
     rg: Option<&str>,
     args: &[String],
 ) -> io::Result<()> {
-    let mut fp = BseqFile::open(path)?;
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
 
     // Write SAM header
     let hdr = sam::write_sam_hdr(mi, rg, args);
     writeln!(out, "{}", hdr)?;
+    map_file_sam_records(mi, opt, path, n_threads, rg, &mut out)?;
+    out.flush()?;
+    Ok(())
+}
+
+pub fn map_file_sam_no_hdr(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    path: &str,
+    n_threads: usize,
+    rg: Option<&str>,
+) -> io::Result<()> {
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    map_file_sam_records(mi, opt, path, n_threads, rg, &mut out)?;
+    out.flush()
+}
+
+fn map_file_sam_records<W: Write>(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    path: &str,
+    n_threads: usize,
+    rg: Option<&str>,
+    out: &mut W,
+) -> io::Result<()> {
+    let mut fp = BseqFile::open(path)?;
     let rg_id = rg.and_then(sam::read_group_id);
 
     let pool = rayon::ThreadPoolBuilder::new()
@@ -187,7 +311,13 @@ pub fn map_file_sam(
                 .map(|rec| {
                     let result = map::map_query(mi, opt, &rec.name, &rec.seq);
                     let mut lines = Vec::new();
-                    if result.regs.is_empty() {
+                    if opt.flag.contains(MapFlags::OUT_JUNC) {
+                        for r in &result.regs {
+                            if r.id == r.parent && r.mapq >= 10 {
+                                lines.extend(map::format_junc(mi, &rec.name, r));
+                            }
+                        }
+                    } else if result.regs.is_empty() {
                         if !opt.flag.contains(MapFlags::SAM_HIT_ONLY) {
                             let mut line = sam::write_sam_record_with_comment(
                                 mi,
@@ -236,7 +366,6 @@ pub fn map_file_sam(
             }
         }
     }
-    out.flush()?;
     Ok(())
 }
 
@@ -286,7 +415,13 @@ pub fn map_file_sam_split(
                     let result =
                         map_split_query(parts, &part_opts, &rid_shifts, opt, &rec.name, &rec.seq);
                     let mut lines = Vec::new();
-                    if result.regs.is_empty() {
+                    if opt.flag.contains(MapFlags::OUT_JUNC) {
+                        for r in &result.regs {
+                            if r.id == r.parent && r.mapq >= 10 {
+                                lines.extend(map::format_junc(mi, &rec.name, r));
+                            }
+                        }
+                    } else if result.regs.is_empty() {
                         if !opt.flag.contains(MapFlags::SAM_HIT_ONLY) {
                             let mut line = sam::write_sam_record_with_comment(
                                 mi,
@@ -337,9 +472,148 @@ pub fn map_file_sam_split(
     out.flush()
 }
 
+pub fn write_split_single_part_records(
+    prefix: &str,
+    part_idx: usize,
+    mi: &MmIdx,
+    opt: &MapOpt,
+    path: &str,
+    n_threads: usize,
+) -> io::Result<()> {
+    let mut part_opt = opt.clone();
+    options::mapopt_update(&mut part_opt, mi);
+    let mut fp = BseqFile::open(path)?;
+    let mut out = OpenOptions::new()
+        .append(true)
+        .open(split::split_tmp_path(prefix, part_idx))?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(n_threads)
+        .build()
+        .unwrap();
+
+    let with_qual = !opt.flag.contains(MapFlags::NO_QUAL);
+    loop {
+        let batch = fp.read_batch(opt.mini_batch_size, with_qual)?;
+        if batch.is_empty() {
+            break;
+        }
+        let records: Vec<_> = pool.install(|| {
+            batch
+                .par_iter()
+                .map(|rec| {
+                    let result = map::map_query(mi, &part_opt, &rec.name, &rec.seq);
+                    SplitQueryRecord {
+                        n_reg: result.regs.len() as i32,
+                        rep_len: result.rep_len,
+                        frag_gap: result.frag_gap,
+                        regs: result.regs,
+                    }
+                })
+                .collect()
+        });
+        for record in &records {
+            split::write_split_query_record(&mut out, record, opt.flag.contains(MapFlags::CIGAR))?;
+        }
+    }
+    out.flush()
+}
+
+pub fn map_file_single_split_disk(
+    mi: &MmIdx,
+    prefix: &str,
+    n_parts: usize,
+    opt: &MapOpt,
+    path: &str,
+    n_threads: usize,
+    rg: Option<&str>,
+    args: &[String],
+) -> io::Result<()> {
+    let headers = split::read_split_headers(prefix, n_parts)?;
+    let mut readers = Vec::with_capacity(n_parts);
+    for part in 0..n_parts {
+        let mut reader =
+            std::io::BufReader::new(std::fs::File::open(split::split_tmp_path(prefix, part))?);
+        let _ = split::read_split_header(&mut reader)?;
+        readers.push(reader);
+    }
+    let mut rid_shifts = Vec::with_capacity(headers.len());
+    let mut shift = 0u32;
+    for header in &headers {
+        rid_shifts.push(shift);
+        shift += header.seqs.len() as u32;
+    }
+    let idx_k = headers.first().map(|h| h.k as i32).unwrap_or(mi.k);
+
+    let mut fp = BseqFile::open(path)?;
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    let rg_id = rg.and_then(sam::read_group_id);
+    if opt.flag.contains(MapFlags::OUT_SAM) {
+        let hdr = sam::write_sam_hdr(mi, rg, args);
+        writeln!(out, "{}", hdr)?;
+    }
+
+    let _pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(n_threads)
+        .build()
+        .unwrap();
+    let with_qual = !opt.flag.contains(MapFlags::NO_QUAL);
+    loop {
+        let batch = fp.read_batch(opt.mini_batch_size, with_qual)?;
+        if batch.is_empty() {
+            break;
+        }
+        for rec in &batch {
+            let mut records = Vec::with_capacity(n_parts);
+            for reader in &mut readers {
+                records.push(split::read_split_query_record(
+                    reader,
+                    opt.flag.contains(MapFlags::CIGAR),
+                )?);
+            }
+            let merged = split::merge_split_query_records(
+                &records,
+                &rid_shifts,
+                opt,
+                idx_k,
+                rec.l_seq as i32,
+            );
+            let result = map::MapResult {
+                regs: merged.regs,
+                rep_len: merged.rep_len,
+                frag_gap: merged.frag_gap,
+            };
+            if opt.flag.contains(MapFlags::OUT_SAM) {
+                let mut lines = Vec::new();
+                format_single_sam_records(mi, opt, rec, &result, rg_id.as_deref(), &mut lines);
+                for line in &lines {
+                    writeln!(out, "{}", line)?;
+                }
+            } else {
+                let lines = map::format_paf_segment_with_comment(
+                    mi,
+                    opt,
+                    &rec.name,
+                    &rec.seq,
+                    Some(&rec.comment),
+                    &result,
+                    1,
+                    0,
+                );
+                for line in &lines {
+                    writeln!(out, "{}", line)?;
+                }
+            }
+        }
+    }
+    out.flush()
+}
+
 struct Fragment {
     records: Vec<BseqRecord>,
 }
+
+const CHECK_PAIR_THRES: usize = 1_000_000;
 
 fn read_fragment_batch(
     fp: &mut BseqFile,
@@ -358,7 +632,18 @@ fn read_fragment_batch(
             },
         };
         let mut records = vec![first];
+        let mut completing_short_boundary = false;
         loop {
+            if total_len + records.iter().map(|rec| rec.l_seq as i64).sum::<i64>() >= chunk_size {
+                if records
+                    .last()
+                    .is_some_and(|rec| rec.l_seq >= CHECK_PAIR_THRES)
+                    && !completing_short_boundary
+                {
+                    break;
+                }
+                completing_short_boundary = true;
+            }
             match fp.read_record()? {
                 Some(next) if seq::qname_same(records[0].name.as_bytes(), next.name.as_bytes()) => {
                     records.push(next);
@@ -425,6 +710,44 @@ pub fn map_file_frag_paf(mi: &MmIdx, opt: &MapOpt, path: &str, n_threads: usize)
     out.flush()
 }
 
+pub fn map_files_frag_paf(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    paths: &[String],
+    n_threads: usize,
+) -> io::Result<()> {
+    let mut fps = paths
+        .iter()
+        .map(|path| BseqFile::open(path))
+        .collect::<io::Result<Vec<_>>>()?;
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(n_threads)
+        .build()
+        .unwrap();
+
+    loop {
+        let batch = read_multi_file_fragment_batch(&mut fps, opt.mini_batch_size, false)?;
+        if batch.is_empty() {
+            break;
+        }
+        let results: Vec<_> = pool.install(|| {
+            batch
+                .par_iter()
+                .map(|frag| format_fragment_paf(mi, opt, None, frag))
+                .collect()
+        });
+        for lines in &results {
+            for line in lines {
+                writeln!(out, "{}", line)?;
+            }
+        }
+    }
+    out.flush()
+}
+
 /// Map a fragment-grouped FASTA/FASTQ file against a split multi-part index and write PAF.
 ///
 /// # Parameters
@@ -472,6 +795,47 @@ pub fn map_file_frag_paf_split(
     out.flush()
 }
 
+pub fn map_files_frag_paf_split(
+    mi: &MmIdx,
+    parts: &[MmIdx],
+    opt: &MapOpt,
+    paths: &[String],
+    n_threads: usize,
+) -> io::Result<()> {
+    let mut fps = paths
+        .iter()
+        .map(|path| BseqFile::open(path))
+        .collect::<io::Result<Vec<_>>>()?;
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    let part_opts = prepare_part_opts(parts, opt);
+    let shifts = rid_shifts(parts);
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(n_threads)
+        .build()
+        .unwrap();
+
+    loop {
+        let batch = read_multi_file_fragment_batch(&mut fps, opt.mini_batch_size, false)?;
+        if batch.is_empty() {
+            break;
+        }
+        let results: Vec<_> = pool.install(|| {
+            batch
+                .par_iter()
+                .map(|frag| format_fragment_paf(mi, opt, Some((parts, &part_opts, &shifts)), frag))
+                .collect()
+        });
+        for lines in &results {
+            for line in lines {
+                writeln!(out, "{}", line)?;
+            }
+        }
+    }
+    out.flush()
+}
+
 /// Map a fragment-grouped FASTA/FASTQ file and write SAM.
 ///
 /// # Parameters
@@ -489,13 +853,55 @@ pub fn map_file_frag_sam(
     rg: Option<&str>,
     args: &[String],
 ) -> io::Result<()> {
-    let mut fp = BseqFile::open(path)?;
-    let mut pending = None;
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
 
     let hdr = sam::write_sam_hdr(mi, rg, args);
     writeln!(out, "{}", hdr)?;
+    map_file_frag_sam_records(mi, opt, path, n_threads, rg, &mut out)?;
+    out.flush()
+}
+
+pub fn map_files_frag_sam(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    paths: &[String],
+    n_threads: usize,
+    rg: Option<&str>,
+    args: &[String],
+) -> io::Result<()> {
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+
+    let hdr = sam::write_sam_hdr(mi, rg, args);
+    writeln!(out, "{}", hdr)?;
+    map_files_frag_sam_records(mi, opt, paths, n_threads, rg, &mut out)?;
+    out.flush()
+}
+
+pub fn map_file_frag_sam_no_hdr(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    path: &str,
+    n_threads: usize,
+    rg: Option<&str>,
+) -> io::Result<()> {
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    map_file_frag_sam_records(mi, opt, path, n_threads, rg, &mut out)?;
+    out.flush()
+}
+
+fn map_file_frag_sam_records<W: Write>(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    path: &str,
+    n_threads: usize,
+    rg: Option<&str>,
+    out: &mut W,
+) -> io::Result<()> {
+    let mut fp = BseqFile::open(path)?;
+    let mut pending = None;
     let rg_id = rg.and_then(sam::read_group_id);
 
     let pool = rayon::ThreadPoolBuilder::new()
@@ -521,7 +927,60 @@ pub fn map_file_frag_sam(
             }
         }
     }
+    Ok(())
+}
+
+pub fn map_files_frag_sam_no_hdr(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    paths: &[String],
+    n_threads: usize,
+    rg: Option<&str>,
+) -> io::Result<()> {
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    map_files_frag_sam_records(mi, opt, paths, n_threads, rg, &mut out)?;
     out.flush()
+}
+
+fn map_files_frag_sam_records<W: Write>(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    paths: &[String],
+    n_threads: usize,
+    rg: Option<&str>,
+    out: &mut W,
+) -> io::Result<()> {
+    let mut fps = paths
+        .iter()
+        .map(|path| BseqFile::open(path))
+        .collect::<io::Result<Vec<_>>>()?;
+    let rg_id = rg.and_then(sam::read_group_id);
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(n_threads)
+        .build()
+        .unwrap();
+
+    let with_qual = !opt.flag.contains(MapFlags::NO_QUAL);
+    loop {
+        let batch = read_multi_file_fragment_batch(&mut fps, opt.mini_batch_size, with_qual)?;
+        if batch.is_empty() {
+            break;
+        }
+        let results: Vec<_> = pool.install(|| {
+            batch
+                .par_iter()
+                .map(|frag| format_fragment_sam(mi, opt, None, frag, rg_id.as_deref()))
+                .collect()
+        });
+        for lines in &results {
+            for line in lines {
+                writeln!(out, "{}", line)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Map a fragment-grouped FASTA/FASTQ file against a split multi-part index and write SAM.
@@ -588,6 +1047,62 @@ pub fn map_file_frag_sam_split(
     out.flush()
 }
 
+pub fn map_files_frag_sam_split(
+    mi: &MmIdx,
+    parts: &[MmIdx],
+    opt: &MapOpt,
+    paths: &[String],
+    n_threads: usize,
+    rg: Option<&str>,
+    args: &[String],
+) -> io::Result<()> {
+    let mut fps = paths
+        .iter()
+        .map(|path| BseqFile::open(path))
+        .collect::<io::Result<Vec<_>>>()?;
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+
+    let hdr = sam::write_sam_hdr(mi, rg, args);
+    writeln!(out, "{}", hdr)?;
+    let rg_id = rg.and_then(sam::read_group_id);
+
+    let part_opts = prepare_part_opts(parts, opt);
+    let shifts = rid_shifts(parts);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(n_threads)
+        .build()
+        .unwrap();
+
+    let with_qual = !opt.flag.contains(MapFlags::NO_QUAL);
+    loop {
+        let batch = read_multi_file_fragment_batch(&mut fps, opt.mini_batch_size, with_qual)?;
+        if batch.is_empty() {
+            break;
+        }
+        let results: Vec<_> = pool.install(|| {
+            batch
+                .par_iter()
+                .map(|frag| {
+                    format_fragment_sam(
+                        mi,
+                        opt,
+                        Some((parts, &part_opts, &shifts)),
+                        frag,
+                        rg_id.as_deref(),
+                    )
+                })
+                .collect()
+        });
+        for lines in &results {
+            for line in lines {
+                writeln!(out, "{}", line)?;
+            }
+        }
+    }
+    out.flush()
+}
+
 type SplitRefs<'a> = (&'a [MmIdx], &'a [MapOpt], &'a [u32]);
 
 fn map_fragment_results(
@@ -624,40 +1139,64 @@ fn map_fragment_results(
         revcomped.push(rev);
     }
     let qseqs: Vec<&[u8]> = oriented.iter().map(Vec::as_slice).collect();
+    if opt.flag.contains(MapFlags::INDEPEND_SEG) {
+        let mut results: Vec<_> = frag
+            .records
+            .iter()
+            .zip(&qseqs)
+            .map(|(rec, qseq)| match split_refs {
+                Some((parts, part_opts, shifts)) => {
+                    map_split_query(parts, part_opts, shifts, opt, &rec.name, qseq)
+                }
+                None => map::map_query(mi, opt, &rec.name, qseq),
+            })
+            .collect();
+        for (result, (rec, rev)) in results.iter_mut().zip(frag.records.iter().zip(revcomped)) {
+            restore_pair_orientation(result, rec.l_seq as i32, rev);
+        }
+        return results;
+    }
     let qname = strip_pe_suffix(&frag.records[0].name);
-    let used_split_refs = split_refs.is_some();
     let mut results = match split_refs {
         Some((parts, part_opts, shifts)) => {
             map_split_fragment_queries(parts, part_opts, shifts, opt, qname, &qseqs)
         }
         None => map::map_frag_queries(mi, opt, qname, &qseqs),
     };
-    if results.len() == 2 {
+    if split_refs.is_some() && results.len() == 2 {
         let (left, right) = results.split_at_mut(1);
-        if used_split_refs {
-            let split_merge_gap = right[0].frag_gap;
-            pair_results_with_gap(
-                opt,
-                split_merge_gap,
-                frag.records[0].l_seq as i32,
-                frag.records[1].l_seq as i32,
-                &mut left[0],
-                &mut right[0],
-            );
-        } else {
-            pair_results(
-                opt,
-                frag.records[0].l_seq as i32,
-                frag.records[1].l_seq as i32,
-                &mut left[0],
-                &mut right[0],
-            );
-        }
+        let split_merge_gap = right[0].frag_gap;
+        pair_results_with_gap(
+            opt,
+            split_merge_gap,
+            frag.records[0].l_seq as i32,
+            frag.records[1].l_seq as i32,
+            &mut left[0],
+            &mut right[0],
+        );
     }
     for (result, (rec, rev)) in results.iter_mut().zip(frag.records.iter().zip(revcomped)) {
         restore_pair_orientation(result, rec.l_seq as i32, rev);
     }
     results
+}
+
+fn map_pair_queries(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    qname0: &str,
+    qname1: &str,
+    frag_qname: &str,
+    qseqs: &[&[u8]],
+) -> Vec<map::MapResult> {
+    if opt.flag.contains(MapFlags::INDEPEND_SEG) {
+        vec![
+            map::map_query(mi, opt, qname0, qseqs[0]),
+            map::map_query(mi, opt, qname1, qseqs[1]),
+        ]
+    } else {
+        map::map_frag_queries(mi, opt, frag_qname, qseqs)
+    }
 }
 
 fn format_fragment_paf(
@@ -714,12 +1253,76 @@ fn format_fragment_sam(
             rg_id,
             &mut lines,
         );
+    } else if frag.records.len() > 2 {
+        for (seg_idx, (rec, result)) in frag.records.iter().zip(&results).enumerate() {
+            format_multi_segment_sam_records(
+                mi, opt, rec, result, &results, seg_idx, rg_id, &mut lines,
+            );
+        }
     } else {
         for (rec, result) in frag.records.iter().zip(&results) {
             format_single_sam_records(mi, opt, rec, result, rg_id, &mut lines);
         }
     }
     lines
+}
+
+fn format_multi_segment_sam_records(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    rec: &BseqRecord,
+    result: &map::MapResult,
+    all_results: &[map::MapResult],
+    seg_idx: usize,
+    rg_id: Option<&str>,
+    lines: &mut Vec<String>,
+) {
+    if append_junc_records(mi, opt, &rec.name, result, lines) {
+        return;
+    }
+    if result.regs.is_empty() {
+        if opt.flag.contains(MapFlags::SAM_HIT_ONLY) {
+            return;
+        }
+        let mut line = sam::write_sam_record_with_comment(
+            mi,
+            strip_pe_suffix(&rec.name),
+            &rec.seq,
+            &rec.qual,
+            None,
+            0,
+            &[],
+            opt.flag,
+            result.rep_len,
+            Some(&rec.comment),
+        );
+        add_multi_segment_fields(mi, &mut line, None, all_results, seg_idx);
+        add_rg_tag(&mut line, rg_id);
+        add_fi_tag(&mut line, seg_idx);
+        lines.push(line);
+    } else {
+        for r in result.regs.iter() {
+            if opt.flag.contains(MapFlags::NO_PRINT_2ND) && r.id != r.parent {
+                continue;
+            }
+            let mut line = sam::write_sam_record_with_comment(
+                mi,
+                strip_pe_suffix(&rec.name),
+                &rec.seq,
+                &rec.qual,
+                Some(r),
+                result.regs.len(),
+                &result.regs,
+                opt.flag,
+                result.rep_len,
+                Some(&rec.comment),
+            );
+            add_multi_segment_fields(mi, &mut line, Some(r), all_results, seg_idx);
+            add_rg_tag(&mut line, rg_id);
+            add_fi_tag(&mut line, seg_idx);
+            lines.push(line);
+        }
+    }
 }
 
 fn format_single_sam_records(
@@ -730,6 +1333,9 @@ fn format_single_sam_records(
     rg_id: Option<&str>,
     lines: &mut Vec<String>,
 ) {
+    if append_junc_records(mi, opt, &rec.name, result, lines) {
+        return;
+    }
     if result.regs.is_empty() {
         if !opt.flag.contains(MapFlags::SAM_HIT_ONLY) {
             let mut line = sam::write_sam_record_with_comment(
@@ -840,20 +1446,14 @@ fn map_split_fragment_queries(
         .map(|_| Vec::with_capacity(parts.len()))
         .collect();
     for (part, part_opt) in parts.iter().zip(part_opts) {
-        let mut frag_results = map::map_frag_queries(part, part_opt, qname, qseqs);
-        if frag_results.len() == 2
-            && part_opt.pe_ori >= 0
-            && part_opt.flag.contains(MapFlags::CIGAR)
-        {
-            let (left, right) = frag_results.split_at_mut(1);
-            pair_results(
-                part_opt,
-                qseqs[0].len() as i32,
-                qseqs[1].len() as i32,
-                &mut left[0],
-                &mut right[0],
-            );
-        }
+        let frag_results = if opt.flag.contains(MapFlags::INDEPEND_SEG) {
+            qseqs
+                .iter()
+                .map(|qseq| map::map_query(part, part_opt, qname, qseq))
+                .collect()
+        } else {
+            map::map_frag_queries(part, part_opt, qname, qseqs)
+        };
         for (seg, result) in frag_results.into_iter().enumerate() {
             let record = SplitQueryRecord {
                 n_reg: result.regs.len() as i32,
@@ -954,17 +1554,16 @@ pub fn map_file_interleaved_pe_sam(
                     let base_name = strip_pe_suffix(&rec1.name);
                     let (seq1, seq2, rev1, rev2) =
                         oriented_pair_sequences(opt, &rec1.seq, &rec2.seq);
-                    let mut frag_results =
-                        map::map_frag_queries(mi, opt, base_name, &[&seq1, &seq2]);
+                    let mut frag_results = map_pair_queries(
+                        mi,
+                        opt,
+                        &rec1.name,
+                        &rec2.name,
+                        base_name,
+                        &[&seq1, &seq2],
+                    );
                     let mut res1 = frag_results.remove(0);
                     let mut res2 = frag_results.remove(0);
-                    pair_results(
-                        opt,
-                        rec1.l_seq as i32,
-                        rec2.l_seq as i32,
-                        &mut res1,
-                        &mut res2,
-                    );
                     restore_pair_orientation(&mut res1, rec1.l_seq as i32, rev1);
                     restore_pair_orientation(&mut res2, rec2.l_seq as i32, rev2);
 
@@ -1085,15 +1684,17 @@ pub fn map_file_interleaved_pe_sam_split(
                     let mut res2 = frag_results.remove(0);
                     restore_pair_orientation(&mut res1, rec1.l_seq as i32, rev1);
                     restore_pair_orientation(&mut res2, rec2.l_seq as i32, rev2);
-                    let split_merge_gap = res2.frag_gap;
-                    pair_results_with_gap(
-                        opt,
-                        split_merge_gap,
-                        rec1.l_seq as i32,
-                        rec2.l_seq as i32,
-                        &mut res1,
-                        &mut res2,
-                    );
+                    if !opt.flag.contains(MapFlags::INDEPEND_SEG) {
+                        let split_merge_gap = res2.frag_gap;
+                        pair_results_with_gap(
+                            opt,
+                            split_merge_gap,
+                            rec1.l_seq as i32,
+                            rec2.l_seq as i32,
+                            &mut res1,
+                            &mut res2,
+                        );
+                    }
 
                     let mut lines = Vec::new();
                     format_pe_sam_records(
@@ -1136,17 +1737,9 @@ pub fn map_file_interleaved_pe_sam_split(
     out.flush()
 }
 
-/// Strip /1 or /2 suffix from read name for PE output.
+/// Strip a trailing `/[0-9]` mate suffix from read name for paired/fragment output.
 fn strip_pe_suffix(name: &str) -> &str {
-    if name.len() >= 2 {
-        let bytes = name.as_bytes();
-        if bytes[bytes.len() - 2] == b'/'
-            && (bytes[bytes.len() - 1] == b'1' || bytes[bytes.len() - 1] == b'2')
-        {
-            return &name[..name.len() - 2];
-        }
-    }
-    name
+    &name[..seq::qname_len(name.as_bytes())]
 }
 
 /// Map paired-end FASTQ files (R1, R2) against the index and write SAM.
@@ -1171,13 +1764,41 @@ pub fn map_file_pe_sam(
     rg: Option<&str>,
     args: &[String],
 ) -> io::Result<()> {
-    let mut fp1 = BseqFile::open(path1)?;
-    let mut fp2 = BseqFile::open(path2)?;
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
 
     let hdr = sam::write_sam_hdr(mi, rg, args);
     writeln!(out, "{}", hdr)?;
+    map_file_pe_sam_records(mi, opt, path1, path2, n_threads, rg, &mut out)?;
+    out.flush()?;
+    Ok(())
+}
+
+pub fn map_file_pe_sam_no_hdr(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    path1: &str,
+    path2: &str,
+    n_threads: usize,
+    rg: Option<&str>,
+) -> io::Result<()> {
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    map_file_pe_sam_records(mi, opt, path1, path2, n_threads, rg, &mut out)?;
+    out.flush()
+}
+
+fn map_file_pe_sam_records<W: Write>(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    path1: &str,
+    path2: &str,
+    n_threads: usize,
+    rg: Option<&str>,
+    out: &mut W,
+) -> io::Result<()> {
+    let mut fp1 = BseqFile::open(path1)?;
+    let mut fp2 = BseqFile::open(path2)?;
     let rg_id = rg.and_then(sam::read_group_id);
 
     let pool = rayon::ThreadPoolBuilder::new()
@@ -1187,22 +1808,7 @@ pub fn map_file_pe_sam(
 
     loop {
         // Read pairs
-        let mut pairs: Vec<(BseqRecord, BseqRecord)> = Vec::new();
-        let mut total_len = 0i64;
-        loop {
-            let r1 = fp1.read_record()?;
-            let r2 = fp2.read_record()?;
-            match (r1, r2) {
-                (Some(rec1), Some(rec2)) => {
-                    total_len += rec1.l_seq as i64 + rec2.l_seq as i64;
-                    pairs.push((rec1, rec2));
-                    if total_len >= opt.mini_batch_size {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
+        let pairs = read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size)?;
         if pairs.is_empty() {
             break;
         }
@@ -1214,17 +1820,16 @@ pub fn map_file_pe_sam(
                 .map(|(rec1, rec2)| {
                     let (seq1, seq2, rev1, rev2) =
                         oriented_pair_sequences(opt, &rec1.seq, &rec2.seq);
-                    let mut frag_results =
-                        map::map_frag_queries(mi, opt, &rec1.name, &[&seq1, &seq2]);
+                    let mut frag_results = map_pair_queries(
+                        mi,
+                        opt,
+                        &rec1.name,
+                        &rec2.name,
+                        &rec1.name,
+                        &[&seq1, &seq2],
+                    );
                     let mut res1 = frag_results.remove(0);
                     let mut res2 = frag_results.remove(0);
-                    pair_results(
-                        opt,
-                        rec1.l_seq as i32,
-                        rec2.l_seq as i32,
-                        &mut res1,
-                        &mut res2,
-                    );
                     restore_pair_orientation(&mut res1, rec1.l_seq as i32, rev1);
                     restore_pair_orientation(&mut res2, rec2.l_seq as i32, rev2);
 
@@ -1263,7 +1868,6 @@ pub fn map_file_pe_sam(
             }
         }
     }
-    out.flush()?;
     Ok(())
 }
 
@@ -1305,22 +1909,7 @@ pub fn map_file_pe_sam_split(
         .unwrap();
 
     loop {
-        let mut pairs: Vec<(BseqRecord, BseqRecord)> = Vec::new();
-        let mut total_len = 0i64;
-        loop {
-            let r1 = fp1.read_record()?;
-            let r2 = fp2.read_record()?;
-            match (r1, r2) {
-                (Some(rec1), Some(rec2)) => {
-                    total_len += rec1.l_seq as i64 + rec2.l_seq as i64;
-                    pairs.push((rec1, rec2));
-                    if total_len >= opt.mini_batch_size {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
+        let pairs = read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size)?;
         if pairs.is_empty() {
             break;
         }
@@ -1343,15 +1932,17 @@ pub fn map_file_pe_sam_split(
                     let mut res2 = frag_results.remove(0);
                     restore_pair_orientation(&mut res1, rec1.l_seq as i32, rev1);
                     restore_pair_orientation(&mut res2, rec2.l_seq as i32, rev2);
-                    let split_merge_gap = res2.frag_gap;
-                    pair_results_with_gap(
-                        opt,
-                        split_merge_gap,
-                        rec1.l_seq as i32,
-                        rec2.l_seq as i32,
-                        &mut res1,
-                        &mut res2,
-                    );
+                    if !opt.flag.contains(MapFlags::INDEPEND_SEG) {
+                        let split_merge_gap = res2.frag_gap;
+                        pair_results_with_gap(
+                            opt,
+                            split_merge_gap,
+                            rec1.l_seq as i32,
+                            rec2.l_seq as i32,
+                            &mut res1,
+                            &mut res2,
+                        );
+                    }
 
                     let mut lines = Vec::new();
                     format_pe_sam_records(
@@ -1386,23 +1977,6 @@ pub fn map_file_pe_sam_split(
         }
     }
     out.flush()
-}
-
-fn pair_results(
-    opt: &MapOpt,
-    qlen1: i32,
-    qlen2: i32,
-    res1: &mut map::MapResult,
-    res2: &mut map::MapResult,
-) {
-    pair_results_with_gap(
-        opt,
-        res1.frag_gap.max(res2.frag_gap),
-        qlen1,
-        qlen2,
-        res1,
-        res2,
-    );
 }
 
 fn pair_results_with_gap(
@@ -1449,13 +2023,17 @@ fn format_pe_sam_records(
     rg_id: Option<&str>,
     lines: &mut Vec<String>,
 ) {
+    if append_junc_records(mi, opt, &rec.name, result, lines) {
+        return;
+    }
+    let qname = strip_pe_suffix(&rec.name);
     if result.regs.is_empty() {
         if opt.flag.contains(MapFlags::SAM_HIT_ONLY) {
             return;
         }
         let mut line = sam::write_sam_record_with_comment(
             mi,
-            &rec.name,
+            qname,
             &rec.seq,
             &rec.qual,
             None,
@@ -1477,7 +2055,7 @@ fn format_pe_sam_records(
             }
             let mut line = sam::write_sam_record_with_comment(
                 mi,
-                &rec.name,
+                qname,
                 &rec.seq,
                 &rec.qual,
                 Some(r),
@@ -1493,6 +2071,24 @@ fn format_pe_sam_records(
             lines.push(line);
         }
     }
+}
+
+fn append_junc_records(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    qname: &str,
+    result: &map::MapResult,
+    lines: &mut Vec<String>,
+) -> bool {
+    if !opt.flag.contains(MapFlags::OUT_JUNC) {
+        return false;
+    }
+    for r in &result.regs {
+        if r.id == r.parent && r.mapq >= 10 {
+            lines.extend(map::format_junc(mi, qname, r));
+        }
+    }
+    true
 }
 
 /// Modify SAM flag field to include PE flags.
@@ -1550,6 +2146,140 @@ fn primary_reg(result: &map::MapResult) -> Option<&crate::types::AlignReg> {
         .find(|r| r.sam_pri)
         .or_else(|| result.regs.iter().find(|r| r.id == r.parent))
         .or_else(|| result.regs.first())
+}
+
+fn add_multi_segment_fields(
+    mi: &MmIdx,
+    line: &mut String,
+    current: Option<&crate::types::AlignReg>,
+    all_results: &[map::MapResult],
+    seg_idx: usize,
+) {
+    let fields: Vec<&str> = line.split('\t').collect();
+    if fields.len() < 9 || all_results.is_empty() {
+        return;
+    }
+
+    let n_seg = all_results.len();
+    let next_idx = (seg_idx + 1) % n_seg;
+    let r_next = primary_reg(&all_results[next_idx]);
+    let r_prev = (1..n_seg).find_map(|i| {
+        let prev_idx = (seg_idx + n_seg - i) % n_seg;
+        primary_reg(&all_results[prev_idx])
+    });
+
+    let mut flag: u16 = fields[1].parse().unwrap_or(0);
+    flag |= 0x1;
+    if current.is_some_and(|r| r.proper_frag) {
+        flag |= 0x2;
+    }
+    if seg_idx == 0 {
+        flag |= 0x40;
+    } else if seg_idx == n_seg - 1 {
+        flag |= 0x80;
+    }
+    if r_next.is_none() {
+        flag |= 0x8;
+    } else if r_next.is_some_and(|r| r.rev) {
+        flag |= 0x20;
+    }
+
+    let mut this_rid = current.map(|r| r.rid);
+    let mut this_pos = current.map(|r| r.rs);
+    if current.is_none() {
+        if let Some(prev) = r_prev {
+            this_rid = Some(prev.rid);
+            this_pos = Some(prev.rs);
+        }
+    }
+
+    let (rnext, pnext, tlen) = if let Some(next) = r_next {
+        let rnext = if this_rid == Some(next.rid) {
+            "=".to_string()
+        } else {
+            mi.seqs
+                .get(next.rid as usize)
+                .map(|seq| seq.name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "*".to_string())
+        };
+        let tlen = if let Some(current) = current {
+            if current.rid == next.rid {
+                inferred_template_len(current, next, seg_idx == 0)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        (rnext, (next.rs + 1).to_string(), tlen.to_string())
+    } else if let (Some(_rid), Some(pos)) = (this_rid, this_pos) {
+        ("=".to_string(), (pos + 1).to_string(), "0".to_string())
+    } else {
+        ("*".to_string(), "0".to_string(), "0".to_string())
+    };
+
+    let mut new_line = String::with_capacity(line.len() + rnext.len() + pnext.len() + tlen.len());
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            new_line.push('\t');
+        }
+        match i {
+            1 => new_line.push_str(&flag.to_string()),
+            2 if current.is_none() => {
+                if let Some(rid) = this_rid {
+                    new_line.push_str(
+                        mi.seqs
+                            .get(rid as usize)
+                            .map(|seq| seq.name.as_str())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or("*"),
+                    );
+                } else {
+                    new_line.push_str(field);
+                }
+            }
+            3 if current.is_none() => {
+                if let Some(pos) = this_pos {
+                    new_line.push_str(&(pos + 1).to_string());
+                } else {
+                    new_line.push_str(field);
+                }
+            }
+            6 => new_line.push_str(&rnext),
+            7 => new_line.push_str(&pnext),
+            8 => new_line.push_str(&tlen),
+            _ => new_line.push_str(field),
+        }
+    }
+    *line = new_line;
+}
+
+fn add_fi_tag(line: &mut String, seg_idx: usize) {
+    let tag = format!("\tFI:i:{}", seg_idx);
+    let mut tabs_seen = 0usize;
+    let mut insert_pos = None;
+    for (pos, ch) in line.char_indices() {
+        if ch == '\t' {
+            tabs_seen += 1;
+            if tabs_seen == 11 {
+                insert_pos = Some(pos);
+            } else if tabs_seen == 12 {
+                if line
+                    .get(insert_pos.unwrap_or(pos) + 1..pos)
+                    .is_some_and(|field| field.starts_with("RG:Z:"))
+                {
+                    insert_pos = Some(pos);
+                }
+                break;
+            }
+        }
+    }
+    if let Some(pos) = insert_pos {
+        line.insert_str(pos, &tag);
+    } else {
+        line.push_str(&tag);
+    }
 }
 
 fn set_unmapped_record_mate_position(mi: &MmIdx, line: &mut String, mate_result: &map::MapResult) {
@@ -1677,20 +2407,7 @@ pub fn map_file_pe_paf(
         .unwrap();
 
     loop {
-        let mut pairs: Vec<(BseqRecord, BseqRecord)> = Vec::new();
-        let mut total_len = 0i64;
-        loop {
-            match (fp1.read_record()?, fp2.read_record()?) {
-                (Some(r1), Some(r2)) => {
-                    total_len += r1.l_seq as i64 + r2.l_seq as i64;
-                    pairs.push((r1, r2));
-                    if total_len >= opt.mini_batch_size {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
+        let pairs = read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size)?;
         if pairs.is_empty() {
             break;
         }
@@ -1701,17 +2418,16 @@ pub fn map_file_pe_paf(
                 .map(|(rec1, rec2)| {
                     let (seq1, seq2, rev1, rev2) =
                         oriented_pair_sequences(opt, &rec1.seq, &rec2.seq);
-                    let mut frag_results =
-                        map::map_frag_queries(mi, opt, &rec1.name, &[&seq1, &seq2]);
+                    let mut frag_results = map_pair_queries(
+                        mi,
+                        opt,
+                        &rec1.name,
+                        &rec2.name,
+                        &rec1.name,
+                        &[&seq1, &seq2],
+                    );
                     let mut res1 = frag_results.remove(0);
                     let mut res2 = frag_results.remove(0);
-                    pair_results(
-                        opt,
-                        rec1.l_seq as i32,
-                        rec2.l_seq as i32,
-                        &mut res1,
-                        &mut res2,
-                    );
                     restore_pair_orientation(&mut res1, rec1.l_seq as i32, rev1);
                     restore_pair_orientation(&mut res2, rec2.l_seq as i32, rev2);
                     let name1 = format!("{}/1", rec1.name);
@@ -1777,20 +2493,7 @@ pub fn map_file_pe_paf_split(
         .unwrap();
 
     loop {
-        let mut pairs: Vec<(BseqRecord, BseqRecord)> = Vec::new();
-        let mut total_len = 0i64;
-        loop {
-            match (fp1.read_record()?, fp2.read_record()?) {
-                (Some(r1), Some(r2)) => {
-                    total_len += r1.l_seq as i64 + r2.l_seq as i64;
-                    pairs.push((r1, r2));
-                    if total_len >= opt.mini_batch_size {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
+        let pairs = read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size)?;
         if pairs.is_empty() {
             break;
         }
@@ -1813,15 +2516,17 @@ pub fn map_file_pe_paf_split(
                     let mut res2 = frag_results.remove(0);
                     restore_pair_orientation(&mut res1, rec1.l_seq as i32, rev1);
                     restore_pair_orientation(&mut res2, rec2.l_seq as i32, rev2);
-                    let split_merge_gap = res2.frag_gap;
-                    pair_results_with_gap(
-                        opt,
-                        split_merge_gap,
-                        rec1.l_seq as i32,
-                        rec2.l_seq as i32,
-                        &mut res1,
-                        &mut res2,
-                    );
+                    if !opt.flag.contains(MapFlags::INDEPEND_SEG) {
+                        let split_merge_gap = res2.frag_gap;
+                        pair_results_with_gap(
+                            opt,
+                            split_merge_gap,
+                            rec1.l_seq as i32,
+                            rec2.l_seq as i32,
+                            &mut res1,
+                            &mut res2,
+                        );
+                    }
                     let name1 = format!("{}/1", rec1.name);
                     let name2 = format!("{}/2", rec2.name);
                     let mut lines = map::format_paf_with_comment(
@@ -1922,15 +2627,17 @@ pub fn map_file_interleaved_pe_paf_split(
                     let mut res2 = frag_results.remove(0);
                     restore_pair_orientation(&mut res1, rec1.l_seq as i32, rev1);
                     restore_pair_orientation(&mut res2, rec2.l_seq as i32, rev2);
-                    let split_merge_gap = res2.frag_gap;
-                    pair_results_with_gap(
-                        opt,
-                        split_merge_gap,
-                        rec1.l_seq as i32,
-                        rec2.l_seq as i32,
-                        &mut res1,
-                        &mut res2,
-                    );
+                    if !opt.flag.contains(MapFlags::INDEPEND_SEG) {
+                        let split_merge_gap = res2.frag_gap;
+                        pair_results_with_gap(
+                            opt,
+                            split_merge_gap,
+                            rec1.l_seq as i32,
+                            rec2.l_seq as i32,
+                            &mut res1,
+                            &mut res2,
+                        );
+                    }
                     let name1 = format!("{}/1", base_name);
                     let name2 = format!("{}/2", base_name);
                     let mut lines = map::format_paf_with_comment(
@@ -2003,7 +2710,124 @@ fn restore_pair_orientation(result: &mut map::MapResult, qlen: i32, was_revcompe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flags::CigarOp;
+    use crate::types::{AlignExtra, AlignReg, Cigar};
     use std::io::Write as IoWrite;
+
+    #[test]
+    fn test_two_file_pair_batch_warns_and_skips_extra_record_shape() {
+        let mut r1_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(r1_file, ">r1a\nACGT\n>r1b\nTGCA").unwrap();
+        r1_file.flush().unwrap();
+        let mut r2_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(r2_file, ">r2a\nACGT").unwrap();
+        r2_file.flush().unwrap();
+
+        let mut fp1 = BseqFile::open(r1_file.path().to_str().unwrap()).unwrap();
+        let mut fp2 = BseqFile::open(r2_file.path().to_str().unwrap()).unwrap();
+        let batch = read_two_file_pair_batch(&mut fp1, &mut fp2, 1_000).unwrap();
+
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].0.name, "r1a");
+        assert_eq!(batch[0].1.name, "r2a");
+        assert!(read_two_file_pair_batch(&mut fp1, &mut fp2, 1_000)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn test_multi_file_fragment_batch_reads_one_record_per_file() {
+        let mut q1 = tempfile::NamedTempFile::new().unwrap();
+        writeln!(q1, ">frag1/1\nACGT\n>frag2/1\nAAAA").unwrap();
+        q1.flush().unwrap();
+        let mut q2 = tempfile::NamedTempFile::new().unwrap();
+        writeln!(q2, ">frag1/2\nTGCA\n>frag2/2\nCCCC").unwrap();
+        q2.flush().unwrap();
+        let mut q3 = tempfile::NamedTempFile::new().unwrap();
+        writeln!(q3, ">frag1/3\nGGGG\n>frag2/3\nTTTT").unwrap();
+        q3.flush().unwrap();
+
+        let mut fps = vec![
+            BseqFile::open(q1.path().to_str().unwrap()).unwrap(),
+            BseqFile::open(q2.path().to_str().unwrap()).unwrap(),
+            BseqFile::open(q3.path().to_str().unwrap()).unwrap(),
+        ];
+        let batch = read_multi_file_fragment_batch(&mut fps, 1_000, false).unwrap();
+
+        assert_eq!(batch.len(), 2);
+        assert_eq!(
+            batch[0]
+                .records
+                .iter()
+                .map(|rec| rec.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["frag1/1", "frag1/2", "frag1/3"]
+        );
+        assert_eq!(
+            batch[1]
+                .records
+                .iter()
+                .map(|rec| rec.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["frag2/1", "frag2/2", "frag2/3"]
+        );
+    }
+
+    #[test]
+    fn test_multi_file_fragment_batch_discards_incomplete_final_row_like_upstream() {
+        let mut q1 = tempfile::NamedTempFile::new().unwrap();
+        writeln!(q1, ">frag1/1\nACGT\n>extra/1\nAAAA").unwrap();
+        q1.flush().unwrap();
+        let mut q2 = tempfile::NamedTempFile::new().unwrap();
+        writeln!(q2, ">frag1/2\nTGCA").unwrap();
+        q2.flush().unwrap();
+
+        let mut fps = vec![
+            BseqFile::open(q1.path().to_str().unwrap()).unwrap(),
+            BseqFile::open(q2.path().to_str().unwrap()).unwrap(),
+        ];
+        let batch = read_multi_file_fragment_batch(&mut fps, 1_000, false).unwrap();
+
+        assert_eq!(batch.len(), 1);
+        assert_eq!(
+            batch[0]
+                .records
+                .iter()
+                .map(|rec| rec.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["frag1/1", "frag1/2"]
+        );
+    }
+
+    #[test]
+    fn test_multi_file_fragment_batch_splits_different_qnames_like_upstream() {
+        let mut q1 = tempfile::NamedTempFile::new().unwrap();
+        writeln!(q1, ">left\nACGT\n>same/1\nAAAA").unwrap();
+        q1.flush().unwrap();
+        let mut q2 = tempfile::NamedTempFile::new().unwrap();
+        writeln!(q2, ">right\nTGCA\n>same/2\nCCCC").unwrap();
+        q2.flush().unwrap();
+
+        let mut fps = vec![
+            BseqFile::open(q1.path().to_str().unwrap()).unwrap(),
+            BseqFile::open(q2.path().to_str().unwrap()).unwrap(),
+        ];
+        let batch = read_multi_file_fragment_batch(&mut fps, 1_000, false).unwrap();
+
+        assert_eq!(batch.len(), 3);
+        assert_eq!(
+            batch
+                .iter()
+                .map(|frag| {
+                    frag.records
+                        .iter()
+                        .map(|rec| rec.name.as_str())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>(),
+            vec![vec!["left"], vec!["right"], vec!["same/1", "same/2"]]
+        );
+    }
 
     #[test]
     fn test_map_file_paf_basic() {
@@ -2104,5 +2928,275 @@ mod tests {
         if !split[1].regs.is_empty() && !full_res[1].regs.is_empty() {
             assert_eq!(split[1].regs[0].rid, full_res[1].regs[0].rid);
         }
+    }
+
+    #[test]
+    fn test_independent_segment_fragment_mapping_matches_single_queries() {
+        let mi = MmIdx::build_from_str(
+            5,
+            10,
+            false,
+            10,
+            &[b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT" as &[u8]],
+            Some(&["ref"]),
+        )
+        .unwrap();
+        let mut opt = MapOpt::default();
+        opt.flag |= MapFlags::INDEPEND_SEG;
+        crate::options::mapopt_update(&mut opt, &mi);
+        let rec1 = BseqRecord {
+            name: "pair/1".to_string(),
+            seq: b"ACGTACGTACGTACGTACGTACGT".to_vec(),
+            qual: Vec::new(),
+            comment: String::new(),
+            l_seq: 24,
+        };
+        let rec2 = BseqRecord {
+            name: "pair/2".to_string(),
+            seq: b"ACGTACGTACGTACGTACGTACGT".to_vec(),
+            qual: Vec::new(),
+            comment: String::new(),
+            l_seq: 24,
+        };
+        let frag = Fragment {
+            records: vec![rec1.clone(), rec2.clone()],
+        };
+
+        let results = map_fragment_results(&mi, &opt, None, &frag);
+        let single1 = map::map_query(&mi, &opt, &rec1.name, &rec1.seq);
+        let single2 = map::map_query(&mi, &opt, &rec2.name, &rec2.seq);
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].regs.len(), single1.regs.len());
+        assert_eq!(results[1].regs.len(), single2.regs.len());
+        assert!(results[0].regs.iter().all(|r| !r.seg_split));
+        assert!(results[1].regs.iter().all(|r| !r.seg_split));
+    }
+
+    #[test]
+    fn test_fragment_batch_completes_short_same_name_across_boundary() {
+        let mut query_file = tempfile::NamedTempFile::new().unwrap();
+        query_file
+            .write_all(b">frag/1\nACGT\n>frag/2\nTGCA\n>next\nAAAA\n")
+            .unwrap();
+        query_file.flush().unwrap();
+
+        let mut fp = BseqFile::open(query_file.path().to_str().unwrap()).unwrap();
+        let mut pending = None;
+
+        let batch = read_fragment_batch(&mut fp, &mut pending, 4, false).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].records.len(), 2);
+        assert_eq!(batch[0].records[0].name, "frag/1");
+        assert_eq!(batch[0].records[1].name, "frag/2");
+
+        let batch = read_fragment_batch(&mut fp, &mut pending, 4, false).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].records.len(), 1);
+        assert_eq!(batch[0].records[0].name, "next");
+    }
+
+    #[test]
+    fn test_fragment_batch_does_not_complete_very_long_same_name_across_boundary() {
+        let seq = vec![b'A'; CHECK_PAIR_THRES];
+        let mut query_file = tempfile::NamedTempFile::new().unwrap();
+        query_file.write_all(b">frag/1\n").unwrap();
+        query_file.write_all(&seq).unwrap();
+        query_file.write_all(b"\n>frag/2\n").unwrap();
+        query_file.write_all(&seq).unwrap();
+        query_file.write_all(b"\n").unwrap();
+        query_file.flush().unwrap();
+
+        let mut fp = BseqFile::open(query_file.path().to_str().unwrap()).unwrap();
+        let mut pending = None;
+
+        let batch =
+            read_fragment_batch(&mut fp, &mut pending, CHECK_PAIR_THRES as i64, false).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].records.len(), 1);
+        assert_eq!(batch[0].records[0].name, "frag/1");
+
+        let batch =
+            read_fragment_batch(&mut fp, &mut pending, CHECK_PAIR_THRES as i64, false).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].records.len(), 1);
+        assert_eq!(batch[0].records[0].name, "frag/2");
+    }
+
+    #[test]
+    fn test_fragment_batch_keeps_extending_after_short_boundary_crossing() {
+        let long_seq = vec![b'A'; CHECK_PAIR_THRES];
+        let mut query_file = tempfile::NamedTempFile::new().unwrap();
+        query_file.write_all(b">frag/1\nACGT\n>frag/2\n").unwrap();
+        query_file.write_all(&long_seq).unwrap();
+        query_file
+            .write_all(b"\n>frag/3\nTGCA\n>next\nAAAA\n")
+            .unwrap();
+        query_file.flush().unwrap();
+
+        let mut fp = BseqFile::open(query_file.path().to_str().unwrap()).unwrap();
+        let mut pending = None;
+
+        let batch = read_fragment_batch(&mut fp, &mut pending, 4, false).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].records.len(), 3);
+        assert_eq!(batch[0].records[0].name, "frag/1");
+        assert_eq!(batch[0].records[1].name, "frag/2");
+        assert_eq!(batch[0].records[2].name, "frag/3");
+
+        let batch = read_fragment_batch(&mut fp, &mut pending, 4, false).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].records.len(), 1);
+        assert_eq!(batch[0].records[0].name, "next");
+    }
+
+    #[test]
+    fn test_strip_pe_suffix_matches_mm_qname_len() {
+        assert_eq!(strip_pe_suffix("read/1"), "read");
+        assert_eq!(strip_pe_suffix("read/2"), "read");
+        assert_eq!(strip_pe_suffix("read/7"), "read");
+        assert_eq!(strip_pe_suffix("read/12"), "read/12");
+        assert_eq!(strip_pe_suffix("read"), "read");
+    }
+
+    #[test]
+    fn test_pe_sam_records_strip_mate_suffix_from_qname() {
+        let mi = MmIdx::build_from_str(5, 10, false, 10, &[b"ACGTACGT" as &[u8]], Some(&["chr1"]))
+            .unwrap();
+        let opt = MapOpt::default();
+        let rec = BseqRecord {
+            name: "pair/1".to_string(),
+            seq: b"ACGT".to_vec(),
+            qual: b"IIII".to_vec(),
+            comment: String::new(),
+            l_seq: 4,
+        };
+        let result = map::MapResult {
+            regs: Vec::new(),
+            rep_len: -1,
+            frag_gap: 0,
+        };
+        let mate_result = map::MapResult {
+            regs: Vec::new(),
+            rep_len: -1,
+            frag_gap: 0,
+        };
+        let mut lines = Vec::new();
+
+        format_pe_sam_records(
+            &mi,
+            &opt,
+            &rec,
+            &result,
+            &mate_result,
+            true,
+            None,
+            &mut lines,
+        );
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].split('\t').next().unwrap(), "pair");
+    }
+
+    #[test]
+    fn test_fi_tag_is_inserted_before_alignment_tags() {
+        let mut line = "read\t0\tchr1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\ttp:A:P\tcm:i:1".to_string();
+        add_rg_tag(&mut line, Some("grp1"));
+        add_fi_tag(&mut line, 2);
+
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(fields[11], "RG:Z:grp1");
+        assert_eq!(fields[12], "FI:i:2");
+        assert_eq!(fields[13], "tp:A:P");
+    }
+
+    fn junc_test_index() -> MmIdx {
+        MmIdx::build_from_str(
+            5,
+            3,
+            false,
+            14,
+            &[b"ACGTGTCCAGACGT" as &[u8]],
+            Some(&["ref1"]),
+        )
+        .unwrap()
+    }
+
+    fn junc_test_record(name: &str) -> BseqRecord {
+        BseqRecord {
+            name: name.to_string(),
+            seq: b"ACGTACGT".to_vec(),
+            qual: b"IIIIIIII".to_vec(),
+            comment: String::new(),
+            l_seq: 8,
+        }
+    }
+
+    fn junc_test_result() -> map::MapResult {
+        let mut r = AlignReg::default();
+        r.rid = 0;
+        r.rs = 0;
+        r.re = 14;
+        r.qs = 0;
+        r.qe = 8;
+        r.id = 0;
+        r.parent = 0;
+        r.mapq = 60;
+        r.is_spliced = true;
+        let mut extra = AlignExtra::default();
+        extra.trans_strand = 1;
+        extra.cigar = Cigar(vec![
+            (4u32 << 4) | CigarOp::Match as u32,
+            (6u32 << 4) | CigarOp::NSkip as u32,
+            (4u32 << 4) | CigarOp::Match as u32,
+        ]);
+        r.extra = Some(Box::new(extra));
+        map::MapResult {
+            regs: vec![r],
+            rep_len: -1,
+            frag_gap: 0,
+        }
+    }
+
+    #[test]
+    fn test_single_sam_out_junc_takes_precedence_for_split_merge_path() {
+        let mi = junc_test_index();
+        let mut opt = MapOpt::default();
+        opt.flag |= MapFlags::OUT_SAM | MapFlags::OUT_JUNC | MapFlags::CIGAR;
+        let rec = junc_test_record("read1");
+        let result = junc_test_result();
+        let mut lines = Vec::new();
+
+        format_single_sam_records(&mi, &opt, &rec, &result, None, &mut lines);
+
+        assert_eq!(lines, vec!["ref1\t4\t10\tread1\t6\t+".to_string()]);
+    }
+
+    #[test]
+    fn test_paired_sam_out_junc_uses_original_segment_name() {
+        let mi = junc_test_index();
+        let mut opt = MapOpt::default();
+        opt.flag |= MapFlags::OUT_SAM | MapFlags::OUT_JUNC | MapFlags::CIGAR;
+        let rec = junc_test_record("pair/1");
+        let result = junc_test_result();
+        let mate_result = map::MapResult {
+            regs: Vec::new(),
+            rep_len: -1,
+            frag_gap: 0,
+        };
+        let mut lines = Vec::new();
+
+        format_pe_sam_records(
+            &mi,
+            &opt,
+            &rec,
+            &result,
+            &mate_result,
+            true,
+            None,
+            &mut lines,
+        );
+
+        assert_eq!(lines, vec!["ref1\t4\t10\tpair/1\t6\t+".to_string()]);
     }
 }

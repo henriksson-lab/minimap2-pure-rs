@@ -18,7 +18,7 @@ struct PerfIntv {
 /// Returns a list of masked intervals as `(start, end)` pairs (0-based, end exclusive).
 ///
 /// # Parameters
-/// * `seq` - input sequence (ASCII); non-ACGT resets the scan
+/// * `seq` - input sequence (ASCII); non-ACGT flushes pending intervals and resets the current word
 /// * `threshold` - score threshold (default 20 in minimap2)
 /// * `window` - window size in bases (default 64 in minimap2)
 pub fn sdust(seq: &[u8], threshold: i32, window: i32) -> Vec<(u32, u32)> {
@@ -214,12 +214,6 @@ fn sdust_core(seq: &[u8], threshold: i32, window: i32, buf: &mut SdustBuf) {
             }
             l = 0;
             t = 0;
-            buf.w.clear();
-            big_l = 0;
-            rv = 0;
-            rw = 0;
-            cv = [0i32; SD_WTOT];
-            cw = [0i32; SD_WTOT];
         }
     }
 }
@@ -253,6 +247,13 @@ mod tests {
         let seq = b"ACGTACGTNNNNACGTACGT";
         let result = sdust(seq, 20, 64);
         let _ = result; // just ensure no panic
+    }
+
+    #[test]
+    fn test_sdust_ambiguous_base_keeps_window_state() {
+        let seq = b"AAAAAACCCCCCGGGGGGNNAAAAAACCCCCCGGGGGG";
+        let result = sdust(seq, 20, 64);
+        assert_eq!(result, vec![(20, 54)]);
     }
 
     #[test]

@@ -189,7 +189,7 @@ unsafe fn ksw_ll_i16_sse2(
 
         for a in 0..m_u {
             for i in 0..slen {
-                let mut v = [0i16; 8];
+                let mut v = [-1i16; 8];
                 for lane in 0..8 {
                     let k = i + lane * slen;
                     if k < qlen {
@@ -481,7 +481,7 @@ pub fn ksw_extz2(
 
         // Z-drop: skip for APPROX_MAX
         if zdrop >= 0 && !flag.contains(KswFlags::APPROX_MAX) && row_max > KSW_NEG_INF / 2 {
-            if apply_zdrop(&mut ez, row_max, i, row_max_j as i32, zdrop, e) {
+            if apply_zdrop(&mut ez, row_max, row_max_j as i32, i, zdrop, e) {
                 break;
             }
         }
@@ -502,13 +502,12 @@ pub fn ksw_extz2(
     // Backtrace start — generate CIGAR even for zdropped
     if with_cigar {
         let (end_i, end_j) = if !ez.zdropped && !is_extz {
-            ez.reach_end = ez.score > KSW_NEG_INF / 2;
             (qlen - 1, tlen - 1)
         } else if !ez.zdropped && is_extz && ez.mqe + end_bonus > ez.max {
             ez.reach_end = true;
             (qlen - 1, ez.mqe_t)
         } else if ez.max_t >= 0 && ez.max_q >= 0 {
-            (ez.max_t.max(0), ez.max_q.max(0))
+            (ez.max_q.max(0), ez.max_t.max(0))
         } else {
             (-1, -1)
         };
@@ -727,7 +726,7 @@ pub fn ksw_extd2(
         if zdrop >= 0 && !flag.contains(KswFlags::APPROX_MAX) {
             let best_j = (j_st..j_en).max_by_key(|&j| h_cur[j]).unwrap_or(j_st);
             if h_cur[best_j] > KSW_NEG_INF / 2 {
-                if apply_zdrop(&mut ez, h_cur[best_j], i, best_j as i32, zdrop, e2) {
+                if apply_zdrop(&mut ez, h_cur[best_j], best_j as i32, i, zdrop, e2) {
                     break;
                 }
             }
@@ -752,14 +751,12 @@ pub fn ksw_extd2(
     // Backtrace start — generate CIGAR even for zdropped (matching C SIMD behavior)
     if with_cigar {
         let (end_i, end_j) = if !ez.zdropped && !is_extz {
-            ez.reach_end = ez.score > KSW_NEG_INF / 2;
             (qlen - 1, tlen - 1)
         } else if !ez.zdropped && is_extz && ez.mqe + end_bonus > ez.max {
             ez.reach_end = true;
             (qlen - 1, ez.mqe_t)
         } else if ez.max_t >= 0 && ez.max_q >= 0 {
-            // apply_zdrop sets max_t=query_pos, max_q=target_pos
-            (ez.max_t.max(0), ez.max_q.max(0))
+            (ez.max_q.max(0), ez.max_t.max(0))
         } else {
             (-1, -1)
         };
@@ -1004,15 +1001,15 @@ pub fn ksw_exts2(
             }
         }
 
-        if zdrop >= 0 && !flag.contains(KswFlags::APPROX_MAX) && ez.max_q >= 0 && ez.max_t >= 0 {
+        if zdrop >= 0 && !flag.contains(KswFlags::APPROX_MAX) {
             let row_best_j = (j_st..=j_en).max_by_key(|&j| h[idx(i, j)]).unwrap_or(j_st);
             let row_best = h[idx(i, row_best_j)];
             if row_best > KSW_NEG_INF / 2
                 && apply_zdrop(
                     &mut ez,
                     row_best,
-                    i as i32 - 1,
                     row_best_j as i32 - 1,
+                    i as i32 - 1,
                     zdrop,
                     e,
                 )
@@ -1023,7 +1020,6 @@ pub fn ksw_exts2(
     }
 
     ez.score = h[idx(qlen, tlen)];
-    ez.reach_end = ez.score > KSW_NEG_INF / 2;
     if with_cigar {
         let (mut i, mut j) = if !ez.zdropped && !is_extz {
             (qlen, tlen)
@@ -2299,7 +2295,7 @@ mod tests {
             KswFlags::empty(),
         );
         assert_eq!(ez.score, 16); // 8 * 2 = 16
-        assert!(ez.reach_end);
+        assert!(!ez.reach_end);
         assert!(!ez.cigar.is_empty());
         // CIGAR should be 8M
         assert_eq!(ez.cigar.len(), 1);
@@ -2315,6 +2311,46 @@ mod tests {
             ksw_ll_i16(&query, &target, 5, &mat, 4, 2),
             ksw_ll_i16_scalar(&query, &target, 5, &mat, 4, 2)
         );
+    }
+
+    #[test]
+    fn test_ksw_ll_i16_padding_lanes_match_scalar() {
+        let mat = make_mat();
+        let query = [0u8, 1, 2, 3, 0, 4, 2, 3, 1, 1, 2];
+        let target = [3u8, 0, 1, 2, 3, 0, 1, 4, 2, 3, 1, 2, 0, 3, 2, 1, 0];
+        assert_eq!(
+            ksw_ll_i16(&query, &target, 5, &mat, 4, 2),
+            ksw_ll_i16_scalar(&query, &target, 5, &mat, 4, 2)
+        );
+    }
+
+    #[test]
+    fn test_extz2_extz_only_sets_reach_end() {
+        let mat = make_mat();
+        let query = [0u8, 1, 2, 3];
+        let target = [0u8, 1, 2, 3];
+        let ez = ksw_extz2(
+            &query,
+            &target,
+            5,
+            &mat,
+            4,
+            2,
+            -1,
+            400,
+            1,
+            KswFlags::EXTZ_ONLY,
+        );
+        assert!(ez.reach_end);
+    }
+
+    #[test]
+    fn test_apply_zdrop_uses_target_query_coordinate_order() {
+        let mut ez = KswResult::new();
+        assert!(!apply_zdrop(&mut ez, 20, 7, 3, 10, 2));
+        assert_eq!((ez.max_t, ez.max_q), (7, 3));
+        assert!(apply_zdrop(&mut ez, -20, 12, 4, 10, 2));
+        assert_eq!((ez.max_t, ez.max_q), (7, 3));
     }
 
     #[test]
@@ -2336,7 +2372,7 @@ mod tests {
         );
         assert!(ez.score > 0);
         assert!(ez.score < 16); // less than perfect
-        assert!(ez.reach_end);
+        assert!(!ez.reach_end);
     }
 
     #[test]
@@ -2400,7 +2436,7 @@ mod tests {
             KswFlags::empty(),
         );
         assert_eq!(ez.score, 16);
-        assert!(ez.reach_end);
+        assert!(!ez.reach_end);
     }
 
     #[test]

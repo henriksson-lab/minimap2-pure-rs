@@ -4,6 +4,11 @@ use std::fmt::Write;
 
 const NT_CHARS: &[u8] = b"acgtn";
 
+#[inline]
+fn diff_tag_capacity(cigar_len: usize, qlen: usize, rlen: usize, floor: usize) -> usize {
+    floor.max(cigar_len.saturating_mul(4).saturating_add(qlen.min(rlen)))
+}
+
 /// Generate the `cs` tag describing per-base differences along a CIGAR-aware alignment.
 ///
 /// Returns `None` if no CIGAR is attached to the region.
@@ -19,15 +24,33 @@ pub fn gen_cs(
     qseq: &[u8], // 0-3 encoded query sequence (forward strand segment)
     no_iden: bool,
 ) -> Option<String> {
+    gen_cs_impl(mi, r, qseq, no_iden, false)
+}
+
+pub fn gen_cs_qstrand(mi: &MmIdx, r: &AlignReg, qseq: &[u8], no_iden: bool) -> Option<String> {
+    gen_cs_impl(mi, r, qseq, no_iden, true)
+}
+
+fn gen_cs_impl(
+    mi: &MmIdx,
+    r: &AlignReg,
+    qseq: &[u8],
+    no_iden: bool,
+    qstrand: bool,
+) -> Option<String> {
     let p = r.extra.as_ref()?;
-    let mut s = String::with_capacity(256);
     let mut q_off = 0usize;
     let mut t_off = r.rs as usize;
 
     // Fetch reference region
     let rlen = (r.re - r.rs) as usize;
+    let mut s = String::with_capacity(diff_tag_capacity(p.cigar.0.len(), qseq.len(), rlen, 256));
     let mut tseq = vec![0u8; rlen];
-    mi.getseq2(r.rev, r.rid as u32, r.rs as u32, r.re as u32, &mut tseq);
+    if qstrand {
+        mi.getseq2(r.rev, r.rid as u32, r.rs as u32, r.re as u32, &mut tseq);
+    } else {
+        mi.getseq(r.rid as u32, r.rs as u32, r.re as u32, &mut tseq);
+    }
 
     for &c in &p.cigar.0 {
         let op = (c & 0xf) as usize;
@@ -62,7 +85,7 @@ pub fn gen_cs(
                             s.push('=');
                             for k in 0..n {
                                 let ti2 = t_off + k - r.rs as usize;
-                                s.push(NT_CHARS[tseq[ti2].min(4) as usize] as char);
+                                s.push((b"ACGTN"[tseq[ti2].min(4) as usize]) as char);
                             }
                         }
                         q_off += n;
@@ -169,14 +192,32 @@ fn write_indel_ds(s: &mut String, len: usize, seq: &[u8], ll: usize, lr: usize) 
 /// * `qseq` - query sequence as 0-3 encoded bases, oriented to match the alignment
 /// * `no_iden` - when `true`, emit `:LEN` instead of `=BASES` for matches
 pub fn gen_ds(mi: &MmIdx, r: &AlignReg, qseq: &[u8], no_iden: bool) -> Option<String> {
+    gen_ds_impl(mi, r, qseq, no_iden, false)
+}
+
+pub fn gen_ds_qstrand(mi: &MmIdx, r: &AlignReg, qseq: &[u8], no_iden: bool) -> Option<String> {
+    gen_ds_impl(mi, r, qseq, no_iden, true)
+}
+
+fn gen_ds_impl(
+    mi: &MmIdx,
+    r: &AlignReg,
+    qseq: &[u8],
+    no_iden: bool,
+    qstrand: bool,
+) -> Option<String> {
     let p = r.extra.as_ref()?;
-    let mut s = String::with_capacity(256);
     let mut q_off = 0usize;
     let mut t_off = 0usize;
 
     let rlen = (r.re - r.rs) as usize;
+    let mut s = String::with_capacity(diff_tag_capacity(p.cigar.0.len(), qseq.len(), rlen, 256));
     let mut tseq = vec![0u8; rlen];
-    mi.getseq2(r.rev, r.rid as u32, r.rs as u32, r.re as u32, &mut tseq);
+    if qstrand {
+        mi.getseq2(r.rev, r.rid as u32, r.rs as u32, r.re as u32, &mut tseq);
+    } else {
+        mi.getseq(r.rid as u32, r.rs as u32, r.re as u32, &mut tseq);
+    }
 
     for &c in &p.cigar.0 {
         let op = (c & 0xf) as usize;
@@ -299,15 +340,27 @@ pub fn gen_ds(mi: &MmIdx, r: &AlignReg, qseq: &[u8], no_iden: bool) -> Option<St
 /// * `r` - mapping region (must have `extra.cigar` set)
 /// * `qseq` - query sequence as 0-3 encoded bases, oriented to match the alignment
 pub fn gen_md(mi: &MmIdx, r: &AlignReg, qseq: &[u8]) -> Option<String> {
+    gen_md_impl(mi, r, qseq, false)
+}
+
+pub fn gen_md_qstrand(mi: &MmIdx, r: &AlignReg, qseq: &[u8]) -> Option<String> {
+    gen_md_impl(mi, r, qseq, true)
+}
+
+fn gen_md_impl(mi: &MmIdx, r: &AlignReg, qseq: &[u8], qstrand: bool) -> Option<String> {
     let p = r.extra.as_ref()?;
-    let mut s = String::with_capacity(128);
     let mut q_off = 0usize;
     let mut t_off = r.rs as usize;
     let mut n_match = 0u32;
 
     let rlen = (r.re - r.rs) as usize;
+    let mut s = String::with_capacity(diff_tag_capacity(p.cigar.0.len(), qseq.len(), rlen, 128));
     let mut tseq = vec![0u8; rlen];
-    mi.getseq2(r.rev, r.rid as u32, r.rs as u32, r.re as u32, &mut tseq);
+    if qstrand {
+        mi.getseq2(r.rev, r.rid as u32, r.rs as u32, r.re as u32, &mut tseq);
+    } else {
+        mi.getseq(r.rid as u32, r.rs as u32, r.re as u32, &mut tseq);
+    }
 
     for &c in &p.cigar.0 {
         let op = (c & 0xf) as usize;
@@ -333,7 +386,7 @@ pub fn gen_md(mi: &MmIdx, r: &AlignReg, qseq: &[u8]) -> Option<String> {
             1 => {
                 q_off += len;
             }
-            2 | 3 => {
+            2 => {
                 write!(s, "{}", n_match).unwrap();
                 n_match = 0;
                 s.push('^');
@@ -345,13 +398,18 @@ pub fn gen_md(mi: &MmIdx, r: &AlignReg, qseq: &[u8]) -> Option<String> {
                     t_off += 1;
                 }
             }
+            3 => {
+                t_off += len;
+            }
             _ => {
                 t_off += len;
                 q_off += len;
             }
         }
     }
-    write!(s, "{}", n_match).unwrap();
+    if n_match > 0 {
+        write!(s, "{}", n_match).unwrap();
+    }
     Some(s)
 }
 
@@ -409,10 +467,70 @@ mod tests {
     }
 
     #[test]
+    fn test_gen_cs_long_perfect_match_uses_uppercase_bases() {
+        let (mi, r, qseq) = make_index_and_reg();
+        let cs = gen_cs(&mi, &r, &qseq, false).unwrap();
+        assert_eq!(cs, "=ACGTACGT");
+    }
+
+    #[test]
     fn test_gen_md_perfect_match() {
         let (mi, r, qseq) = make_index_and_reg();
         let md = gen_md(&mi, &r, &qseq).unwrap();
         assert_eq!(md, "8"); // 8 matches
+    }
+
+    #[test]
+    fn test_gen_md_n_skip_advances_reference_without_deletion() {
+        let mi = MmIdx::build_from_str(
+            5,
+            5,
+            false,
+            10,
+            &[b"AAAACCCCGGGG" as &[u8]],
+            Some(&["ref1"]),
+        )
+        .unwrap();
+        let mut cigar = Cigar::new();
+        cigar.push(CigarOp::Match, 4);
+        cigar.push(CigarOp::NSkip, 4);
+        cigar.push(CigarOp::Match, 4);
+        let mut r = AlignReg::default();
+        r.rid = 0;
+        r.rs = 0;
+        r.re = 12;
+        r.qs = 0;
+        r.qe = 8;
+        r.extra = Some(Box::new(AlignExtra {
+            cigar,
+            ..AlignExtra::default()
+        }));
+        let qseq = vec![0u8, 0, 0, 0, 2, 2, 2, 2];
+
+        let md = gen_md(&mi, &r, &qseq).unwrap();
+        assert_eq!(md, "8");
+    }
+
+    #[test]
+    fn test_gen_md_omits_trailing_zero_after_final_mismatch() {
+        let mi =
+            MmIdx::build_from_str(5, 5, false, 10, &[b"ACGT" as &[u8]], Some(&["ref1"])).unwrap();
+        let mut cigar = Cigar::new();
+        cigar.push(CigarOp::Match, 4);
+        let mut r = AlignReg::default();
+        r.rid = 0;
+        r.rs = 0;
+        r.re = 4;
+        r.qs = 0;
+        r.qe = 4;
+        r.extra = Some(Box::new(AlignExtra {
+            cigar,
+            ..AlignExtra::default()
+        }));
+        let qseq = vec![0u8, 1, 2, 0];
+
+        let md = gen_md(&mi, &r, &qseq).unwrap();
+        assert_eq!(md, "3T");
     }
 
     #[test]

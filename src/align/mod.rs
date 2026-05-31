@@ -3,6 +3,7 @@ pub mod ksw2_simd;
 pub mod score;
 
 use std::cell::RefCell;
+use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -151,16 +152,30 @@ pub fn cigar_decode(c: u32) -> (u32, u32) {
     (c & 0xf, c >> 4)
 }
 
+#[inline]
+pub(crate) fn decimal_digits_u32(mut n: u32) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+pub(crate) fn cigar_text_capacity(cigar: &[u32]) -> usize {
+    cigar.iter().map(|&c| decimal_digits_u32(c >> 4) + 1).sum()
+}
+
 /// Format a CIGAR array as a human-readable string like "12M3I5M".
 ///
 /// # Parameters
 /// * `cigar` - slice of BAM-encoded CIGAR elements (`len<<4 | op`)
 pub fn cigar_to_string(cigar: &[u32]) -> String {
     const OPS: &[u8] = b"MIDNSHP=XB";
-    let mut s = String::new();
+    let mut s = String::with_capacity(cigar_text_capacity(cigar));
     for &c in cigar {
         let (op, len) = cigar_decode(c);
-        s.push_str(&len.to_string());
+        write!(s, "{}", len).unwrap();
         if (op as usize) < OPS.len() {
             s.push(OPS[op as usize] as char);
         }
@@ -322,6 +337,99 @@ fn append_cigar(cigar: &mut Vec<u32>, new_ops: &[u32]) {
     }
 }
 
+#[inline]
+fn qseq_for_alignment<'a>(
+    opt: &MapOpt,
+    rev: bool,
+    qseq_fwd: &'a [u8],
+    qseq_rev: &'a [u8],
+) -> &'a [u8] {
+    if opt.flag.contains(crate::flags::MapFlags::QSTRAND) {
+        qseq_fwd
+    } else if rev {
+        qseq_rev
+    } else {
+        qseq_fwd
+    }
+}
+
+#[inline]
+fn fill_tseq_for_alignment(
+    opt: &MapOpt,
+    mi: &MmIdx,
+    rev: bool,
+    rid: u32,
+    st: u32,
+    en: u32,
+    buf: &mut [u8],
+) -> i32 {
+    if opt.flag.contains(crate::flags::MapFlags::QSTRAND) {
+        mi.getseq2(rev, rid, st, en, buf)
+    } else {
+        mi.getseq(rid, st, en, buf)
+    }
+}
+
+#[inline]
+fn final_query_interval(opt: &MapOpt, rev: bool, qlen: i32, qs1: i32, q_cig: i32) -> (i32, i32) {
+    if !rev || opt.flag.contains(crate::flags::MapFlags::QSTRAND) {
+        (qs1.max(0), (qs1 + q_cig).min(qlen))
+    } else {
+        ((qlen - (qs1 + q_cig)).max(0), (qlen - qs1).min(qlen))
+    }
+}
+
+#[inline]
+fn splice_ksw_flags(
+    mut flag: KswFlags,
+    rev: bool,
+    splice_strand: crate::flags::MapFlags,
+    opt: &MapOpt,
+) -> KswFlags {
+    if splice_strand.contains(crate::flags::MapFlags::SPLICE_FOR) {
+        flag |= if rev {
+            KswFlags::SPLICE_REV
+        } else {
+            KswFlags::SPLICE_FOR
+        };
+    }
+    if splice_strand.contains(crate::flags::MapFlags::SPLICE_REV) {
+        flag |= if rev {
+            KswFlags::SPLICE_FOR
+        } else {
+            KswFlags::SPLICE_REV
+        };
+    }
+    if opt.flag.contains(crate::flags::MapFlags::SPLICE_FLANK) {
+        flag |= KswFlags::SPLICE_FLANK;
+    }
+    if !opt.flag.contains(crate::flags::MapFlags::SPLICE_OLD) {
+        flag |= KswFlags::SPLICE_CMPLX;
+    }
+    flag
+}
+
+#[inline]
+fn apply_fix_cigar_shifts(
+    opt: &MapOpt,
+    rev: bool,
+    q_shift: i32,
+    t_shift: i32,
+    qs1: &mut i32,
+    qe1: &mut i32,
+    rs1: &mut i32,
+) {
+    *rs1 += t_shift;
+    if q_shift == 0 {
+        return;
+    }
+    if rev && opt.flag.contains(crate::flags::MapFlags::QSTRAND) {
+        *qe1 -= q_shift;
+    } else {
+        *qs1 += q_shift;
+    }
+}
+
 #[cfg(feature = "tracehash")]
 fn trace_align1_stage(
     stage: i64,
@@ -360,7 +468,7 @@ fn do_align(
     bw: i32,
     zdrop: i32,
     end_bonus: i32,
-    flag: KswFlags,
+    mut flag: KswFlags,
     rev: bool,
     splice_strand: crate::flags::MapFlags,
 ) -> KswResult {
@@ -378,31 +486,11 @@ fn do_align(
         ez.zdropped = true;
         return ez;
     }
+    if opt.transition != 0 && opt.b != opt.transition {
+        flag |= KswFlags::GENERIC_SC;
+    }
     if opt.flag.contains(crate::flags::MapFlags::SPLICE) {
-        let mut splice_flag = flag;
-        if splice_strand.contains(crate::flags::MapFlags::SPLICE_FOR) {
-            splice_flag |= if rev {
-                KswFlags::SPLICE_REV
-            } else {
-                KswFlags::SPLICE_FOR
-            };
-        }
-        if splice_strand.contains(crate::flags::MapFlags::SPLICE_REV) {
-            splice_flag |= if rev {
-                KswFlags::SPLICE_FOR
-            } else {
-                KswFlags::SPLICE_REV
-            };
-        }
-        if !splice_flag.intersects(KswFlags::SPLICE_FOR | KswFlags::SPLICE_REV) {
-            splice_flag |= KswFlags::SPLICE_FOR;
-        }
-        if opt.flag.contains(crate::flags::MapFlags::SPLICE_FLANK) {
-            splice_flag |= KswFlags::SPLICE_FLANK;
-        }
-        if !opt.flag.contains(crate::flags::MapFlags::SPLICE_OLD) {
-            splice_flag |= KswFlags::SPLICE_CMPLX;
-        }
+        let splice_flag = splice_ksw_flags(flag, rev, splice_strand, opt);
         let dp_start = if profile { Some(Instant::now()) } else { None };
         let splice_ez = ksw2_simd::ksw_exts2_dispatch(
             qsub,
@@ -790,12 +878,12 @@ fn seed_ext_score(
     if re <= rs || qe <= qs {
         return 0;
     }
+    let rev = (a.x >> 63) != 0;
     let mut tseq = vec![0u8; (re - rs) as usize];
-    if mi.getseq(rid, rs as u32, re as u32, &mut tseq) < 0 {
+    if fill_tseq_for_alignment(opt, mi, rev, rid, rs as u32, re as u32, &mut tseq) < 0 {
         return 0;
     }
-    let rev = (a.x >> 63) != 0;
-    let qseq = if rev { qseq_rev } else { qseq_fwd };
+    let qseq = qseq_for_alignment(opt, rev, qseq_fwd, qseq_rev);
     if qs as usize >= qseq.len() || qe as usize > qseq.len() {
         return 0;
     }
@@ -1056,6 +1144,102 @@ fn ungapped_score(qseq: &[u8], tseq: &[u8], opt: &MapOpt) -> i32 {
         .sum()
 }
 
+#[inline]
+fn use_ungapped_gap_fill(is_sr: bool, is_sr_rna: bool, gap_qlen: usize, gap_tlen: usize) -> bool {
+    (is_sr || is_sr_rna) && gap_qlen == gap_tlen
+}
+
+fn sr_rna_flank_match_counts(qsub: &[u8], tseq: &[u8]) -> (usize, usize) {
+    let qlen = qsub.len();
+    let tlen = tseq.len();
+    let ll = (0..qlen)
+        .filter(|&i| qsub[i] == tseq[i] && qsub[i] < 4)
+        .count();
+    let lr = (0..qlen)
+        .filter(|&i| qsub[qlen - 1 - i] == tseq[tlen - 1 - i] && qsub[qlen - 1 - i] < 4)
+        .count();
+    (ll, lr)
+}
+
+fn align_sr_rna_gap(
+    opt: &MapOpt,
+    qsub: &[u8],
+    tseq: &[u8],
+    junc: Option<&[u8]>,
+    mat: &[i8],
+    bw: i32,
+    zdrop: i32,
+    flag: KswFlags,
+    rev: bool,
+    splice_strand: crate::flags::MapFlags,
+) -> Option<KswResult> {
+    const MAX_QLEN_FLANK: usize = 100;
+    let qlen = qsub.len();
+    let tlen = tseq.len();
+    let ilen = (opt.q2 as usize).saturating_mul(2);
+    let tlen2 = qlen.checked_mul(2)?.checked_add(ilen)?;
+    if qlen > MAX_QLEN_FLANK || tlen2 > tlen {
+        return None;
+    }
+
+    let (ll, lr) = sr_rna_flank_match_counts(qsub, tseq);
+    if qlen.saturating_sub(ll + lr) > 9 {
+        return None;
+    }
+
+    let mut tseq2 = vec![4u8; tlen2];
+    tseq2[..qlen].copy_from_slice(&tseq[..qlen]);
+    tseq2[qlen + ilen..].copy_from_slice(&tseq[tlen - qlen..]);
+
+    let junc2 = junc.map(|j| {
+        let mut out = vec![0u8; tlen2];
+        out[..qlen].copy_from_slice(&j[..qlen]);
+        out[qlen + ilen..].copy_from_slice(&j[tlen - qlen..]);
+        out
+    });
+
+    let mut ez = do_align(
+        opt,
+        qsub,
+        &tseq2,
+        junc2.as_deref(),
+        mat,
+        bw,
+        zdrop,
+        -1,
+        flag,
+        rev,
+        splice_strand,
+    );
+    if ez.zdropped || ez.cigar.is_empty() {
+        return None;
+    }
+    if (ez.cigar[0] & 0xf) != CigarOp::Match as u32
+        || (ez.cigar[ez.cigar.len() - 1] & 0xf) != CigarOp::Match as u32
+    {
+        return None;
+    }
+    let mut n_skip = 0;
+    let mut n_ins = 0;
+    for &c in &ez.cigar {
+        match c & 0xf {
+            x if x == CigarOp::NSkip as u32 => n_skip += 1,
+            x if x == CigarOp::Ins as u32 => n_ins += 1,
+            _ => {}
+        }
+    }
+    if n_skip != 1 || n_ins > 0 {
+        return None;
+    }
+    let extra_skip = ((tlen - tlen2) as u32) << 4;
+    for c in &mut ez.cigar {
+        if (*c & 0xf) == CigarOp::NSkip as u32 {
+            *c += extra_skip;
+        }
+    }
+    Some(ez)
+}
+
 /// Perform anchor-based gap-filling alignment for a single region.
 ///
 /// Follows mm_align1() from align.c:
@@ -1168,6 +1352,7 @@ fn align1_impl(
     let is_sr = opt.flag.contains(crate::flags::MapFlags::SR);
     let is_hpc = mi.flag.contains(crate::flags::IdxFlags::HPC);
     let is_splice = opt.flag.contains(crate::flags::MapFlags::SPLICE);
+    let is_sr_rna = opt.flag.contains(crate::flags::MapFlags::SR_RNA) && is_splice;
 
     let (as1, cnt1) = if is_sr && !is_hpc {
         max_stretch(r, a)
@@ -1190,7 +1375,7 @@ fn align1_impl(
     }
     let rid = r.rid as u32;
     let rev = r.rev;
-    let qseq = if rev { qseq_rev } else { qseq_fwd };
+    let qseq = qseq_for_alignment(opt, rev, qseq_fwd, qseq_rev);
     let ref_len = mi.seqs[rid as usize].len as i32;
 
     let bw = (opt.bw as f32 * 1.5 + 1.0) as i32;
@@ -1386,7 +1571,15 @@ fn align1_impl(
             } else {
                 None
             };
-            mi.getseq(rid, rs0 as u32, rs as u32, &mut tseq_buf[..tlen_ext]);
+            fill_tseq_for_alignment(
+                opt,
+                mi,
+                rev,
+                rid,
+                rs0 as u32,
+                rs as u32,
+                &mut tseq_buf[..tlen_ext],
+            );
             let mut rev_buf = ALIGN_REV_BUF.with(|c| std::mem::take(&mut *c.borrow_mut()));
             let total_rev = tlen_ext + qlen_ext;
             if rev_buf.len() < total_rev {
@@ -1513,7 +1706,10 @@ fn align1_impl(
                 if gap_tlen > tseq_buf.len() {
                     tseq_buf.resize(gap_tlen, 0);
                 }
-                mi.getseq(
+                fill_tseq_for_alignment(
+                    opt,
+                    mi,
+                    rev,
                     rid,
                     cur_rs as u32,
                     next_re as u32,
@@ -1527,7 +1723,7 @@ fn align1_impl(
                 }
                 // First pass: alignment with approximate z-drop
                 let mut ungapped_cigar = false;
-                let mut ez = if is_sr && gap_qlen == gap_tlen {
+                let mut ez = if use_ungapped_gap_fill(is_sr, is_sr_rna, gap_qlen, gap_tlen) {
                     let score = ungapped_score(qsub, &tseq_buf[..gap_tlen], opt);
                     let max_gapped_score = (gap_qlen as i32 - 2) * opt.a - 2 * (opt.q + opt.e);
                     if score > max_gapped_score {
@@ -1560,6 +1756,34 @@ fn align1_impl(
                             splice_strand,
                         )
                     }
+                } else if is_sr_rna {
+                    align_sr_rna_gap(
+                        opt,
+                        qsub,
+                        &tseq_buf[..gap_tlen],
+                        gap_junc.as_deref(),
+                        mat,
+                        use_bw,
+                        opt.zdrop,
+                        KswFlags::APPROX_MAX,
+                        rev,
+                        splice_strand,
+                    )
+                    .unwrap_or_else(|| {
+                        do_align(
+                            opt,
+                            qsub,
+                            &tseq_buf[..gap_tlen],
+                            gap_junc.as_deref(),
+                            mat,
+                            use_bw,
+                            opt.zdrop,
+                            -1,
+                            KswFlags::APPROX_MAX,
+                            rev,
+                            splice_strand,
+                        )
+                    })
                 } else {
                     do_align(
                         opt,
@@ -1712,7 +1936,15 @@ fn align1_impl(
             if rext > tseq_buf.len() {
                 tseq_buf.resize(rext, 0);
             }
-            mi.getseq(rid, cur_rs as u32, re0 as u32, &mut tseq_buf[..rext]);
+            fill_tseq_for_alignment(
+                opt,
+                mi,
+                rev,
+                rid,
+                cur_rs as u32,
+                re0 as u32,
+                &mut tseq_buf[..rext],
+            );
             let qsub = &qseq[cur_qs as usize..qe0 as usize];
             let right_junc =
                 splice_junc_window(mi, opt, rid, cur_rs, re0, rev, splice_strand, false);
@@ -1776,7 +2008,15 @@ fn align1_impl(
         tseq_buf.resize(fix_tlen, 0);
     }
     if fix_tlen > 0 {
-        mi.getseq(rid, rs1 as u32, re1 as u32, &mut tseq_buf[..fix_tlen]);
+        fill_tseq_for_alignment(
+            opt,
+            mi,
+            rev,
+            rid,
+            rs1 as u32,
+            re1 as u32,
+            &mut tseq_buf[..fix_tlen],
+        );
     }
     let fix_qseq = if qs1 >= 0 && qe1 <= qlen && qs1 < qe1 && (qe1 as usize) <= qseq.len() {
         &qseq[qs1 as usize..qe1 as usize]
@@ -1786,8 +2026,7 @@ fn align1_impl(
 
     // Fix CIGAR: left-align internal indels and normalize leading I/D.
     let (q_shift, t_shift) = fix_cigar(&mut cigar_ops, fix_qseq, &tseq_buf[..fix_tlen]);
-    rs1 += t_shift;
-    qs1 += q_shift;
+    apply_fix_cigar_shifts(opt, rev, q_shift, t_shift, &mut qs1, &mut qe1, &mut rs1);
     if cigar_ops.is_empty() {
         return split_regs;
     }
@@ -1798,7 +2037,15 @@ fn align1_impl(
         tseq_buf.resize(final_tlen, 0);
     }
     if final_tlen > 0 {
-        mi.getseq(rid, rs1 as u32, re1 as u32, &mut tseq_buf[..final_tlen]);
+        fill_tseq_for_alignment(
+            opt,
+            mi,
+            rev,
+            rid,
+            rs1 as u32,
+            re1 as u32,
+            &mut tseq_buf[..final_tlen],
+        );
     }
     let final_qseq = if qs1 >= 0 && qe1 <= qlen && qs1 < qe1 && (qe1 as usize) <= qseq.len() {
         &qseq[qs1 as usize..qe1 as usize]
@@ -1857,13 +2104,7 @@ fn align1_impl(
     }
     r.rs = rs1.max(0);
     r.re = (rs1 + t_cig).min(ref_len);
-    if !rev {
-        r.qs = qs1.max(0);
-        r.qe = (qs1 + q_cig).min(qlen);
-    } else {
-        r.qs = (qlen - (qs1 + q_cig)).max(0);
-        r.qe = (qlen - qs1).min(qlen);
-    }
+    (r.qs, r.qe) = final_query_interval(opt, rev, qlen, qs1, q_cig);
     r.mlen = mlen;
     r.blen = blen;
     r.is_spliced = is_spliced;
@@ -2160,18 +2401,6 @@ pub fn align1_inv(
         return None;
     }
 
-    let (mlen, blen, n_ambi, dp_max) = compute_cigar_stats(
-        &ez.cigar,
-        q_align,
-        t_align,
-        mat,
-        opt.q,
-        opt.e,
-        !(opt
-            .flag
-            .intersects(crate::flags::MapFlags::SR | crate::flags::MapFlags::SR_RNA)),
-    );
-
     let mut r_inv = AlignReg::default();
     r_inv.id = -1;
     r_inv.parent = crate::types::PARENT_UNSET;
@@ -2188,28 +2417,111 @@ pub fn align1_inv(
     }
     r_inv.rs = r1.re + t_off;
     r_inv.re = r_inv.rs + ez.max_t + 1;
-    r_inv.mlen = mlen;
-    r_inv.blen = blen;
+    update_inversion_extra_like_c(&mut r_inv, ez.cigar, q_align, t_align, mat, opt, ez.max);
+    Some(r_inv)
+}
 
-    let extra = AlignExtra {
-        dp_score: ez.max,
+fn update_inversion_extra_like_c(
+    r: &mut AlignReg,
+    mut cigar: Vec<u32>,
+    qseq: &[u8],
+    tseq: &[u8],
+    mat: &[i8],
+    opt: &MapOpt,
+    dp_score: i32,
+) {
+    let (q_shift, t_shift) = fix_cigar(&mut cigar, qseq, tseq);
+    if t_shift > 0 {
+        r.rs += t_shift;
+    }
+    if q_shift > 0 {
+        if r.rev {
+            r.qe -= q_shift;
+        } else {
+            r.qs += q_shift;
+        }
+    }
+
+    let q_start = q_shift.max(0) as usize;
+    let t_start = t_shift.max(0) as usize;
+    let qseq = qseq.get(q_start..).unwrap_or(&[]);
+    let tseq = tseq.get(t_start..).unwrap_or(&[]);
+    let log_gap = !(opt
+        .flag
+        .intersects(crate::flags::MapFlags::SR | crate::flags::MapFlags::SR_RNA));
+    let (mlen, blen, n_ambi, dp_max) =
+        compute_cigar_stats(&cigar, qseq, tseq, mat, opt.q, opt.e, log_gap);
+    if opt.flag.contains(crate::flags::MapFlags::EQX) {
+        update_cigar_eqx(&mut cigar, qseq, tseq);
+    }
+
+    r.mlen = mlen;
+    r.blen = blen;
+    r.extra = Some(Box::new(AlignExtra {
+        dp_score,
         dp_max,
         dp_max2: 0,
         dp_max0: dp_max,
         n_ambi,
         trans_strand: 0,
-        cigar: Cigar(ez.cigar),
-    };
-    r_inv.extra = Some(Box::new(extra));
-    Some(r_inv)
+        cigar: Cigar(cigar),
+    }));
 }
 
 /// Convert M operations to =/X based on actual base comparison.
 /// Matches mm_update_cigar_eqx() from align.c.
 fn update_cigar_eqx(cigar: &mut Vec<u32>, qseq: &[u8], tseq: &[u8]) {
-    let mut new_cigar = Vec::new();
+    let mut n_eqx = 0usize;
+    let mut n_m = 0usize;
     let mut q_off = 0usize;
     let mut t_off = 0usize;
+    for &c in cigar.iter() {
+        let op = c & 0xf;
+        let mut len = (c >> 4) as usize;
+        if op == 0 {
+            while len > 0 {
+                let mut l = 0usize;
+                while l < len && qseq[q_off + l] == tseq[t_off + l] {
+                    l += 1;
+                }
+                if l > 0 {
+                    n_eqx += 1;
+                    len -= l;
+                    q_off += l;
+                    t_off += l;
+                }
+
+                l = 0;
+                while l < len && qseq[q_off + l] != tseq[t_off + l] {
+                    l += 1;
+                }
+                if l > 0 {
+                    n_eqx += 1;
+                    len -= l;
+                    q_off += l;
+                    t_off += l;
+                }
+            }
+            n_m += 1;
+        } else if op == 1 {
+            q_off += len;
+        } else if op == 2 || op == 3 {
+            t_off += len;
+        }
+    }
+
+    if n_eqx == n_m {
+        for c in cigar.iter_mut() {
+            if (*c & 0xf) == 0 {
+                *c = (*c & !0xf) | 7;
+            }
+        }
+        return;
+    }
+
+    let mut new_cigar = Vec::new();
+    q_off = 0;
+    t_off = 0;
     for &c in cigar.iter() {
         let op = c & 0xf;
         let len = (c >> 4) as usize;
@@ -2528,13 +2840,7 @@ pub fn align_skeleton(
                 // Match C align.c:1124 — `r->p->trans_strand = trans_strand;`
                 // unconditional assignment from the score-derived winner.
                 extra.trans_strand = trans_strand;
-                if chosen.is_spliced {
-                    if trans_strand == 1 || trans_strand == 2 {
-                        extra.dp_max += (opt.a + opt.b) + ((opt.a + opt.b) >> 1);
-                    } else {
-                        extra.dp_max -= opt.a + opt.b;
-                    }
-                }
+                apply_splice_trans_strand_dp_adjust(extra, chosen.is_spliced, trans_strand, opt);
             }
             r = chosen;
             chosen_splits
@@ -2674,6 +2980,23 @@ fn should_skip_rev_sr_rna(
         && forward.qe == qlen
 }
 
+#[inline]
+fn apply_splice_trans_strand_dp_adjust(
+    extra: &mut AlignExtra,
+    is_spliced: bool,
+    trans_strand: u8,
+    opt: &MapOpt,
+) {
+    if !is_spliced {
+        return;
+    }
+    if trans_strand == 1 || trans_strand == 2 {
+        extra.dp_max += (opt.a + opt.b) + ((opt.a + opt.b) >> 1);
+    } else if trans_strand == 3 {
+        extra.dp_max -= opt.a + opt.b;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2725,6 +3048,51 @@ mod tests {
     }
 
     #[test]
+    fn test_do_align_transition_uses_generic_scoring() {
+        let mut mat = Vec::new();
+        score::gen_ts_mat(5, &mut mat, 2, 4, 1, 1);
+        let mut opt = MapOpt::default();
+        opt.a = 2;
+        opt.b = 4;
+        opt.transition = 1;
+        opt.sc_ambi = 1;
+        opt.q = 4;
+        opt.e = 2;
+        opt.q2 = 4;
+        opt.e2 = 2;
+
+        let query = [0u8, 2, 0, 2];
+        let target = [0u8, 0, 0, 0];
+        let generic = do_align(
+            &opt,
+            &query,
+            &target,
+            None,
+            &mat,
+            -1,
+            400,
+            0,
+            KswFlags::EXTZ_ONLY,
+            false,
+            crate::flags::MapFlags::empty(),
+        );
+        let non_generic = align_pair(
+            &query,
+            &target,
+            5,
+            &mat,
+            opt.q as i8,
+            opt.e as i8,
+            -1,
+            400,
+            0,
+            KswFlags::EXTZ_ONLY,
+        );
+
+        assert!(generic.score > non_generic.score);
+    }
+
+    #[test]
     fn test_cigar_to_string() {
         let cigar = vec![
             (10u32 << 4) | 0, // 10M
@@ -2732,6 +3100,163 @@ mod tests {
             (5u32 << 4) | 0,  // 5M
         ];
         assert_eq!(cigar_to_string(&cigar), "10M2I5M");
+    }
+
+    #[test]
+    fn test_qstrand_alignment_uses_forward_query_and_revcomp_target() {
+        let mi =
+            MmIdx::build_from_str(3, 2, false, 14, &[b"AAACCC" as &[u8]], Some(&["chr1"])).unwrap();
+        let mut opt = MapOpt::default();
+        let mut buf = vec![0u8; 6];
+
+        fill_tseq_for_alignment(&opt, &mi, true, 0, 0, 6, &mut buf);
+        assert_eq!(buf, vec![0, 0, 0, 1, 1, 1]);
+
+        opt.flag |= crate::flags::MapFlags::QSTRAND;
+        fill_tseq_for_alignment(&opt, &mi, true, 0, 0, 6, &mut buf);
+        assert_eq!(buf, vec![2, 2, 2, 3, 3, 3]);
+
+        let qseq_fwd = [2u8, 2, 2, 3, 3, 3];
+        let qseq_rev = [0u8; 6];
+        assert_eq!(
+            qseq_for_alignment(&opt, true, &qseq_fwd, &qseq_rev),
+            &qseq_fwd
+        );
+    }
+
+    #[test]
+    fn test_seed_ext_score_honors_qstrand_reference_orientation() {
+        let mi =
+            MmIdx::build_from_str(3, 2, false, 14, &[b"AAACCC" as &[u8]], Some(&["chr1"])).unwrap();
+        let mut opt = MapOpt::default();
+        opt.flag |= crate::flags::MapFlags::QSTRAND;
+        opt.anchor_ext_len = 0;
+        let mut mat = Vec::new();
+        gen_simple_mat(5, &mut mat, 2, 4, 1);
+        let qseq_fwd = [2u8, 2, 2, 3, 3, 3];
+        let qseq_rev = [4u8; 6];
+        let anchor = Mm128::new((1u64 << 63) | 5, (6u64 << 32) | 5);
+
+        assert_eq!(
+            seed_ext_score(&opt, &mi, &mat, 6, &qseq_fwd, &qseq_rev, &anchor),
+            12
+        );
+    }
+
+    #[test]
+    fn test_qstrand_final_query_interval_stays_forward_on_rev_alignment() {
+        let mut opt = MapOpt::default();
+
+        assert_eq!(final_query_interval(&opt, true, 100, 10, 25), (65, 90));
+
+        opt.flag |= crate::flags::MapFlags::QSTRAND;
+        assert_eq!(final_query_interval(&opt, true, 100, 10, 25), (10, 35));
+    }
+
+    #[test]
+    fn test_splice_no_strand_does_not_force_forward_ksw_flag() {
+        let mut opt = MapOpt::default();
+        opt.flag |= crate::flags::MapFlags::SPLICE;
+
+        let flags = splice_ksw_flags(
+            KswFlags::APPROX_MAX,
+            false,
+            crate::flags::MapFlags::empty(),
+            &opt,
+        );
+
+        assert!(flags.contains(KswFlags::APPROX_MAX));
+        assert!(flags.contains(KswFlags::SPLICE_CMPLX));
+        assert!(!flags.intersects(KswFlags::SPLICE_FOR | KswFlags::SPLICE_REV));
+    }
+
+    #[test]
+    fn test_splice_direction_flags_flip_on_reverse_alignment() {
+        let mut opt = MapOpt::default();
+        opt.flag |= crate::flags::MapFlags::SPLICE | crate::flags::MapFlags::SPLICE_OLD;
+
+        let flags = splice_ksw_flags(
+            KswFlags::empty(),
+            true,
+            crate::flags::MapFlags::SPLICE_FOR,
+            &opt,
+        );
+
+        assert!(flags.contains(KswFlags::SPLICE_REV));
+        assert!(!flags.contains(KswFlags::SPLICE_FOR));
+        assert!(!flags.contains(KswFlags::SPLICE_CMPLX));
+    }
+
+    #[test]
+    fn test_qstrand_rev_fix_cigar_query_shift_trims_query_end() {
+        let mut opt = MapOpt::default();
+        opt.flag |= crate::flags::MapFlags::QSTRAND;
+        let mut qs1 = 10;
+        let mut qe1 = 17;
+        let mut rs1 = 20;
+
+        apply_fix_cigar_shifts(&opt, true, 2, 3, &mut qs1, &mut qe1, &mut rs1);
+
+        assert_eq!(qs1, 10);
+        assert_eq!(qe1, 15);
+        assert_eq!(rs1, 23);
+    }
+
+    #[test]
+    fn test_inversion_extra_fixup_trims_leading_insert_like_c() {
+        let mut mat = Vec::new();
+        gen_simple_mat(5, &mut mat, 2, 4, 1);
+        let opt = MapOpt::default();
+        let qseq = [3u8, 3, 0, 1, 2, 3];
+        let tseq = [0u8, 1, 2, 3];
+        let cigar = vec![(2u32 << 4) | 1, 4u32 << 4];
+
+        let mut fwd = AlignReg {
+            qs: 10,
+            qe: 16,
+            rs: 20,
+            re: 24,
+            ..Default::default()
+        };
+        update_inversion_extra_like_c(&mut fwd, cigar.clone(), &qseq, &tseq, &mat, &opt, 8);
+        assert_eq!((fwd.qs, fwd.qe, fwd.rs, fwd.re), (12, 16, 20, 24));
+        assert_eq!(cigar_to_string(&fwd.extra.as_ref().unwrap().cigar.0), "4M");
+        assert_eq!((fwd.mlen, fwd.blen), (4, 4));
+
+        let mut rev = AlignReg {
+            rev: true,
+            qs: 10,
+            qe: 16,
+            rs: 20,
+            re: 24,
+            ..Default::default()
+        };
+        update_inversion_extra_like_c(&mut rev, cigar, &qseq, &tseq, &mat, &opt, 8);
+        assert_eq!((rev.qs, rev.qe, rev.rs, rev.re), (10, 14, 20, 24));
+        assert_eq!(cigar_to_string(&rev.extra.as_ref().unwrap().cigar.0), "4M");
+    }
+
+    #[test]
+    fn test_inversion_extra_fixup_trims_leading_deletion_like_c() {
+        let mut mat = Vec::new();
+        gen_simple_mat(5, &mut mat, 2, 4, 1);
+        let opt = MapOpt::default();
+        let qseq = [0u8, 1, 2, 3];
+        let tseq = [3u8, 3, 0, 1, 2, 3];
+        let cigar = vec![(2u32 << 4) | 2, 4u32 << 4];
+
+        let mut r = AlignReg {
+            qs: 10,
+            qe: 14,
+            rs: 20,
+            re: 26,
+            ..Default::default()
+        };
+        update_inversion_extra_like_c(&mut r, cigar, &qseq, &tseq, &mat, &opt, 8);
+
+        assert_eq!((r.qs, r.qe, r.rs, r.re), (10, 14, 22, 26));
+        assert_eq!(cigar_to_string(&r.extra.as_ref().unwrap().cigar.0), "4M");
+        assert_eq!((r.mlen, r.blen), (4, 4));
     }
 
     #[test]
@@ -2747,6 +3272,17 @@ mod tests {
             "EQX CIGAR should contain = and X, got: {}",
             s
         );
+    }
+
+    #[test]
+    fn test_update_cigar_eqx_preserves_in_place_match_boundaries() {
+        let qseq = [0u8, 1, 2, 3, 0];
+        let tseq = [0u8, 1, 2, 3, 0];
+        let mut cigar = vec![2u32 << 4, 3u32 << 4];
+
+        update_cigar_eqx(&mut cigar, &qseq, &tseq);
+
+        assert_eq!(cigar, vec![(2u32 << 4) | 7, (3u32 << 4) | 7]);
     }
 
     #[test]
@@ -2881,5 +3417,61 @@ mod tests {
         assert!(!should_skip_rev_sr_rna(
             &no_sr_rna, 150, &original, &forward
         ));
+    }
+
+    #[test]
+    fn test_spliced_dp_adjust_leaves_trans_strand_zero_unchanged() {
+        let mut opt = MapOpt::default();
+        opt.a = 2;
+        opt.b = 4;
+
+        let mut unknown = AlignExtra {
+            dp_max: 100,
+            ..Default::default()
+        };
+        apply_splice_trans_strand_dp_adjust(&mut unknown, true, 0, &opt);
+        assert_eq!(unknown.dp_max, 100);
+
+        let mut forward = AlignExtra {
+            dp_max: 100,
+            ..Default::default()
+        };
+        apply_splice_trans_strand_dp_adjust(&mut forward, true, 1, &opt);
+        assert_eq!(forward.dp_max, 109);
+
+        let mut reverse = AlignExtra {
+            dp_max: 100,
+            ..Default::default()
+        };
+        apply_splice_trans_strand_dp_adjust(&mut reverse, true, 2, &opt);
+        assert_eq!(reverse.dp_max, 109);
+
+        let mut ambiguous = AlignExtra {
+            dp_max: 100,
+            ..Default::default()
+        };
+        apply_splice_trans_strand_dp_adjust(&mut ambiguous, true, 3, &opt);
+        assert_eq!(ambiguous.dp_max, 94);
+    }
+
+    #[test]
+    fn test_sr_rna_equal_gap_uses_ungapped_shortcut() {
+        assert!(use_ungapped_gap_fill(false, true, 42, 42));
+        assert!(use_ungapped_gap_fill(true, false, 42, 42));
+        assert!(!use_ungapped_gap_fill(false, true, 42, 43));
+        assert!(!use_ungapped_gap_fill(false, false, 42, 42));
+    }
+
+    #[test]
+    fn test_sr_rna_flank_counts_are_not_prefix_limited() {
+        let qsub = [0u8, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
+        let mut tseq = vec![4u8; 40];
+        for (i, &b) in qsub.iter().enumerate() {
+            tseq[i] = if i % 2 == 0 { b } else { 4 };
+            let right = tseq.len() - qsub.len() + i;
+            tseq[right] = if i % 3 == 0 { b } else { 4 };
+        }
+
+        assert_eq!(sr_rna_flank_match_counts(&qsub, &tseq), (6, 4));
     }
 }

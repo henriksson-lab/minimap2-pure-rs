@@ -384,8 +384,8 @@ pub fn hit_sort(regs: &mut Vec<AlignReg>, alt_diff_frac: f32) {
         return;
     }
     // Filter out cnt==0 entries (soft deleted) and sort
-    let mut kept: Vec<(u64, usize)> = Vec::new();
-    for (i, r) in regs.iter().enumerate() {
+    let mut kept: Vec<(u64, usize, AlignReg)> = Vec::new();
+    for (i, r) in regs.drain(..).enumerate() {
         if r.inv || r.cnt > 0 {
             let score = if let Some(ref p) = r.extra {
                 p.dp_max
@@ -397,12 +397,11 @@ pub fn hit_sort(regs: &mut Vec<AlignReg>, alt_diff_frac: f32) {
             } else {
                 score
             };
-            kept.push(((score as u64) << 32 | r.hash as u64, i));
+            kept.push(((score as u64) << 32 | r.hash as u64, i, r));
         }
     }
     kept.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))); // descending, C radix reverse tie order
-    let new_regs: Vec<AlignReg> = kept.iter().map(|&(_, i)| regs[i].clone()).collect();
-    *regs = new_regs;
+    regs.extend(kept.into_iter().map(|(_, _, r)| r));
 }
 
 /// Set the SAM primary flag (`sam_pri`) on exactly one primary per query.
@@ -626,7 +625,7 @@ pub fn select_sub_with_strand(
     }
     let n = regs.len();
     let mut n_2nd = 0i32;
-    let mut k = 0usize;
+    let mut keep = vec![false; n];
     for i in 0..n {
         let p = regs[i].parent as usize;
         let mut to_keep = false;
@@ -657,15 +656,12 @@ pub fn select_sub_with_strand(
             to_keep = true;
             n_2nd += 1;
         }
-        if to_keep {
-            if k != i {
-                regs[k] = regs[i].clone();
-            }
-            k += 1;
-        }
+        keep[i] = to_keep;
     }
-    let changed = k != n;
-    regs.truncate(k);
+
+    let changed = keep.iter().any(|&x| !x);
+    let mut keep = keep.into_iter();
+    regs.retain(|_| keep.next().unwrap());
     if changed {
         sync_regs(regs);
     }
@@ -678,21 +674,17 @@ pub fn select_sub_with_strand(
 /// * `regs` - regions to filter in place; consults each region's `div`
 pub fn filter_strand_retained(regs: &mut Vec<AlignReg>) {
     let n = regs.len();
-    let mut k = 0usize;
+    let mut keep = vec![false; n];
     for i in 0..n {
         let p = regs[i].parent as usize;
-        let keep = !regs[i].strand_retained
+        keep[i] = !regs[i].strand_retained
             || p >= regs.len()
             || regs[i].div < regs[p].div * 5.0
             || regs[i].div < 0.01;
-        if keep {
-            if k != i {
-                regs[k] = regs[i].clone();
-            }
-            k += 1;
-        }
     }
-    regs.truncate(k);
+
+    let mut keep = keep.into_iter();
+    regs.retain(|_| keep.next().unwrap());
 }
 
 /// Drop low-quality regions by chain count, DP score, and clipping ratio. Matches `mm_filter_regs()`.
@@ -817,11 +809,11 @@ pub fn set_mapq(
 
             let mapq = if let Some(ref p) = r.extra {
                 if p.dp_max2 > 0 && p.dp_max > 0 {
-                    let identity = r.mlen as f32 / r.blen.max(1) as f32;
+                    let identity = r.mlen as f32 / r.blen as f32;
                     let x = if is_sr && is_splice {
                         p.dp_max2 as f32 / p.dp_max as f32
                     } else {
-                        p.dp_max2 as f32 * subsc as f32 / p.dp_max as f32 / r.score0.max(1) as f32
+                        p.dp_max2 as f32 * subsc as f32 / p.dp_max as f32 / r.score0 as f32
                     };
                     let mut mq = (identity
                         * pen_cm
@@ -840,21 +832,16 @@ pub fn set_mapq(
                     }
                     mq
                 } else {
-                    let x = subsc as f32 / r.score0.max(1) as f32;
-                    if p.dp_max > 0 {
-                        let identity = r.mlen as f32 / r.blen.max(1) as f32;
-                        (identity
-                            * pen_cm
-                            * Q_COEF
-                            * (1.0 - x)
-                            * (p.dp_max as f32 / match_sc as f32).ln())
-                            as i32
-                    } else {
-                        (pen_cm * Q_COEF * (1.0 - x) * (r.score as f32).ln()) as i32
-                    }
+                    let x = subsc as f32 / r.score0 as f32;
+                    let identity = r.mlen as f32 / r.blen as f32;
+                    (identity
+                        * pen_cm
+                        * Q_COEF
+                        * (1.0 - x)
+                        * (p.dp_max as f32 / match_sc as f32).ln()) as i32
                 }
             } else {
-                let x = subsc as f32 / r.score0.max(1) as f32;
+                let x = subsc as f32 / r.score0 as f32;
                 (pen_cm * Q_COEF * (1.0 - x) * (r.score as f32).ln()) as i32
             };
 
@@ -889,23 +876,23 @@ fn set_inv_mapq(regs: &mut [AlignReg]) {
     if regs.len() < 3 || !regs.iter().any(|r| r.inv) {
         return;
     }
-    let mut aux: Vec<(i32, i32, usize)> = regs
+    let mut aux: Vec<(u64, usize)> = regs
         .iter()
         .enumerate()
         .filter_map(|(i, r)| {
             if r.parent == r.id || r.parent < 0 {
-                Some((r.rid, r.rs, i))
+                Some((((r.rid as u64) << 32) | r.rs as u32 as u64, i))
             } else {
                 None
             }
         })
         .collect();
-    aux.sort_unstable_by_key(|&(rid, rs, _)| (rid, rs));
+    aux.sort_unstable_by_key(|&(key, i)| (key, i));
     for i in 1..aux.len().saturating_sub(1) {
-        let inv_idx = aux[i].2;
+        let inv_idx = aux[i].1;
         if regs[inv_idx].inv {
-            let left_idx = aux[i - 1].2;
-            let right_idx = aux[i + 1].2;
+            let left_idx = aux[i - 1].1;
+            let right_idx = aux[i + 1].1;
             regs[inv_idx].mapq = regs[left_idx].mapq.min(regs[right_idx].mapq);
         }
     }
@@ -914,6 +901,20 @@ fn set_inv_mapq(regs: &mut [AlignReg]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::AlignExtra;
+
+    fn test_reg(id: i32, parent: i32, score: i32) -> AlignReg {
+        AlignReg {
+            id,
+            parent,
+            score,
+            qs: id * 10,
+            qe: id * 10 + 5,
+            rs: id * 20,
+            re: id * 20 + 5,
+            ..Default::default()
+        }
+    }
 
     fn make_anchors_and_chains() -> (Vec<Mm128>, Vec<u64>) {
         // Simple chain: 5 anchors on rid=0, forward strand
@@ -988,6 +989,31 @@ mod tests {
     }
 
     #[test]
+    fn test_set_mapq_with_zero_dp_max_clamps_to_zero() {
+        let mut r = AlignReg {
+            id: 0,
+            parent: 0,
+            cnt: 12,
+            score: 100,
+            score0: 100,
+            mlen: 90,
+            blen: 100,
+            extra: Some(Box::new(AlignExtra {
+                dp_max: 0,
+                dp_max2: 0,
+                ..AlignExtra::default()
+            })),
+            ..Default::default()
+        };
+        r.subsc = 40;
+        let mut regs = vec![r];
+
+        set_mapq(&mut regs, 40, 2, 0, false, false);
+
+        assert_eq!(regs[0].mapq, 0);
+    }
+
+    #[test]
     fn test_set_inv_mapq_copies_neighbor_minimum() {
         let mut left = AlignReg::default();
         left.id = 0;
@@ -1018,6 +1044,49 @@ mod tests {
     }
 
     #[test]
+    fn test_set_inv_mapq_ties_use_original_index_order() {
+        let mut left = AlignReg {
+            id: 0,
+            parent: 0,
+            rid: 0,
+            rs: 100,
+            mapq: 60,
+            ..Default::default()
+        };
+        let inv = AlignReg {
+            id: 1,
+            parent: PARENT_UNSET,
+            inv: true,
+            rid: 0,
+            rs: 100,
+            mapq: 0,
+            ..Default::default()
+        };
+        let right_same_key = AlignReg {
+            id: 2,
+            parent: 2,
+            rid: 0,
+            rs: 100,
+            mapq: 12,
+            ..Default::default()
+        };
+        let far_right = AlignReg {
+            id: 3,
+            parent: 3,
+            rid: 0,
+            rs: 200,
+            mapq: 7,
+            ..Default::default()
+        };
+        left.score = 1; // keep a non-default field to ensure sorting ignores scores
+        let mut regs = vec![left, inv, right_same_key, far_right];
+
+        set_inv_mapq(&mut regs);
+
+        assert_eq!(regs[1].mapq, 12);
+    }
+
+    #[test]
     fn test_sync_regs() {
         let (a, u) = make_anchors_and_chains();
         let mut regs = gen_regs(42, 600, &u, &a, false);
@@ -1025,5 +1094,71 @@ mod tests {
         sync_regs(&mut regs);
         assert_eq!(regs[0].id, 0);
         assert_eq!(regs[0].parent, 0);
+    }
+
+    #[test]
+    fn test_select_sub_uses_original_parent_indices_while_filtering() {
+        let mut regs = vec![
+            test_reg(0, 0, 100),
+            test_reg(1, 0, 1),
+            test_reg(2, 2, 100),
+            test_reg(3, 3, 1000),
+            test_reg(4, 2, 200),
+        ];
+
+        select_sub(0.5, 0, 10, &mut regs);
+
+        assert_eq!(regs.len(), 4);
+        assert_eq!(
+            regs.iter().map(|r| r.score).collect::<Vec<_>>(),
+            vec![100, 100, 1000, 200]
+        );
+        assert_eq!(regs[3].parent, 1);
+    }
+
+    #[test]
+    fn test_filter_strand_retained_uses_original_parent_indices() {
+        let mut regs = vec![
+            AlignReg {
+                id: 0,
+                parent: 0,
+                div: 0.001,
+                ..Default::default()
+            },
+            AlignReg {
+                id: 1,
+                parent: 0,
+                strand_retained: true,
+                div: 0.2,
+                ..Default::default()
+            },
+            AlignReg {
+                id: 2,
+                parent: 2,
+                div: 0.1,
+                ..Default::default()
+            },
+            AlignReg {
+                id: 3,
+                parent: 3,
+                div: 0.001,
+                ..Default::default()
+            },
+            AlignReg {
+                id: 4,
+                parent: 2,
+                strand_retained: true,
+                div: 0.2,
+                ..Default::default()
+            },
+        ];
+
+        filter_strand_retained(&mut regs);
+
+        assert_eq!(regs.len(), 4);
+        assert_eq!(
+            regs.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![0, 2, 3, 4]
+        );
     }
 }

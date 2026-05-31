@@ -68,25 +68,18 @@ pub fn chain_backtrack(
     min_sc: i32,
     max_drop: i32,
 ) -> Vec<u64> {
-    // Count candidates meeting min_sc
-    let mut n_z: usize = 0;
-    for i in 0..n as usize {
-        if f[i] >= min_sc {
-            n_z += 1;
-        }
-    }
-    if n_z == 0 {
-        return Vec::new();
-    }
-
-    // Build and sort (score, index) array
-    let mut z: Vec<Mm128> = Vec::with_capacity(n_z);
+    // Build and sort (score, index) array for candidates meeting min_sc.
+    let mut z: Vec<Mm128> = Vec::new();
     for i in 0..n as usize {
         if f[i] >= min_sc {
             z.push(Mm128::new(f[i] as u64, i as u64));
         }
     }
+    if z.is_empty() {
+        return Vec::new();
+    }
     radix_sort_mm128(&mut z);
+    let n_z = z.len();
 
     // First pass: count chains and their total anchors
     t.iter_mut().for_each(|x| *x = 0);

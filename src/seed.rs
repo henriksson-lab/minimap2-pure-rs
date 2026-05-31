@@ -419,16 +419,7 @@ pub fn expand_seeds_to_anchors(
     qlen: i32,
     flag: crate::flags::MapFlags,
 ) -> Vec<Mm128> {
-    // Pre-compute total anchor count for capacity hint
-    let n_a: usize = seeds
-        .iter()
-        .filter(|s| !s.flt)
-        .map(|s| match &s.positions {
-            SeedPositions::Single(_) => 1,
-            SeedPositions::Multi { count, .. } => *count,
-        })
-        .sum();
-    let mut anchors = Vec::with_capacity(n_a);
+    let mut anchors = Vec::with_capacity(seeds.len());
     for seed in seeds {
         if seed.flt {
             continue;
@@ -480,6 +471,13 @@ pub fn expand_seeds_to_anchors(
             if is_forward {
                 // Forward strand
                 x = rid_bits | rpos as u64;
+                qp = q_pos;
+            } else if flag.contains(crate::flags::MapFlags::QSTRAND) {
+                let rid = (r >> 32) as usize;
+                let tlen = mi.seqs[rid].len;
+                x = (1u64 << 63)
+                    | rid_bits
+                    | (tlen.wrapping_sub(rpos + 1 - q_span).wrapping_sub(1) as u64);
                 qp = q_pos;
             } else {
                 // Reverse strand
@@ -821,6 +819,36 @@ mod tests {
             crate::flags::MapFlags::empty(),
         );
         assert_eq!(anchors.len() as i64, result.n_a);
+    }
+
+    #[test]
+    fn test_expand_seeds_qstrand_reverse_flips_reference_not_query() {
+        let mi = crate::index::MmIdx::build_from_str(
+            5,
+            5,
+            false,
+            10,
+            &[b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT" as &[u8]],
+            Some(&["ref"]),
+        )
+        .unwrap();
+        let seed = Seed {
+            q_pos: 20 << 1,
+            q_span: 5,
+            n: 1,
+            flt: false,
+            seg_id: 0,
+            is_tandem: false,
+            positions: SeedPositions::Single((30u64 << 1) | 1),
+        };
+
+        let anchors =
+            expand_seeds_to_anchors(&mi, &[seed], None, 100, crate::flags::MapFlags::QSTRAND);
+
+        assert_eq!(anchors.len(), 1);
+        assert_ne!(anchors[0].x >> 63, 0);
+        assert_eq!(anchors[0].x as u32, mi.seqs[0].len - (30 + 1 - 5) - 1);
+        assert_eq!(anchors[0].y as u32, 20);
     }
 
     #[test]

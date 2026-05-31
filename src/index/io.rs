@@ -4,17 +4,30 @@ use crate::flags::IdxFlags;
 use crate::junc::JUNC_ANNO;
 use crate::junc::{JumpDb, JumpEdge};
 use crate::types::{IdxSeq, MM_IDX_MAGIC};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufWriter, Read, Write};
 
 const MM2RS_ALT_MAGIC: &[u8; 4] = b"ALT\0";
 const MM2RS_JUMP_MAGIC: &[u8; 4] = b"JJP\0";
 
-/// Write an index to a binary .mmi file. Matches mm_idx_dump().
+/// Write an index to a binary .mmi file. Matches upstream `mm_idx_dump()`.
 ///
 /// # Parameters
 /// * `w` - destination writer (wrapped in a 64 KiB BufWriter internally)
 /// * `mi` - index to serialize; little-endian-only on-disk layout
 pub fn idx_dump<W: Write>(w: &mut W, mi: &MmIdx) -> io::Result<()> {
+    idx_dump_inner(w, mi, false)
+}
+
+/// Write a Rust-extended index with optional ALT/JUMP metadata.
+///
+/// This format is readable by `idx_load_with_extensions()` but intentionally
+/// not used for normal `.mmi` output because upstream minimap2 treats trailing
+/// private bytes as extra index parts.
+pub fn idx_dump_with_extensions<W: Write>(w: &mut W, mi: &MmIdx) -> io::Result<()> {
+    idx_dump_inner(w, mi, true)
+}
+
+fn idx_dump_inner<W: Write>(w: &mut W, mi: &MmIdx, write_extensions: bool) -> io::Result<()> {
     // Little-endian-only: we cast &[u32]/&[u64] directly to &[u8] to match
     // C's fwrite(ptr, elem_size, count, fp). Rewrite per-element on BE if needed.
     const _: () = assert!(cfg!(target_endian = "little"));
@@ -40,7 +53,7 @@ pub fn idx_dump<W: Write>(w: &mut W, mi: &MmIdx) -> io::Result<()> {
         let l = name_bytes.len() as u8;
         w.write_all(&[l])?;
         if l > 0 {
-            w.write_all(name_bytes)?;
+            w.write_all(&name_bytes[..l as usize])?;
         }
         w.write_all(&seq.len.to_le_bytes())?;
         sum_len += seq.len as u64;
@@ -53,10 +66,8 @@ pub fn idx_dump<W: Write>(w: &mut W, mi: &MmIdx) -> io::Result<()> {
     //   (key, val) pairs : u64  # key LSB = 1 marks singleton (val = position)
     //                           # key LSB = 0 marks multi  (val = (offset<<32)|count)
     //
-    // Our in-memory bucket always stores every position in p with
-    // val = (offset<<32)|count, so we compact singletons into the kv stream
-    // and rebuild a contiguous multi-only p[] at write time. idx_load()
-    // expands both forms back into the unified all-in-p runtime layout.
+    // In memory, singletons are already stored as key|1 -> position. Multi-hit
+    // entries use val = (offset<<32)|count into p[].
     let mut compact_p: Vec<u64> = Vec::new();
     let mut kv_pairs: Vec<u64> = Vec::new();
     for b in &mi.buckets {
@@ -65,17 +76,17 @@ pub fn idx_dump<W: Write>(w: &mut W, mi: &MmIdx) -> io::Result<()> {
         if let Some(h) = &b.h {
             kv_pairs.reserve(h.len() * 2);
             for (&key, &val) in h.iter() {
+                if key & 1 != 0 {
+                    kv_pairs.push(key);
+                    kv_pairs.push(val);
+                    continue;
+                }
                 let offset = (val >> 32) as usize;
                 let count = (val as u32) as usize;
-                if count == 1 {
-                    kv_pairs.push(key | 1);
-                    kv_pairs.push(b.p[offset]);
-                } else {
-                    let new_offset = compact_p.len() as u64;
-                    compact_p.extend_from_slice(&b.p[offset..offset + count]);
-                    kv_pairs.push(key);
-                    kv_pairs.push((new_offset << 32) | count as u64);
-                }
+                let new_offset = compact_p.len() as u64;
+                compact_p.extend_from_slice(&b.p[offset..offset + count]);
+                kv_pairs.push(key);
+                kv_pairs.push((new_offset << 32) | count as u64);
             }
         }
         let n = compact_p.len() as i32;
@@ -110,23 +121,25 @@ pub fn idx_dump<W: Write>(w: &mut W, mi: &MmIdx) -> io::Result<()> {
             }
         }
     }
-    if mi.n_alt > 0 || mi.seqs.iter().any(|seq| seq.is_alt) {
+    if write_extensions && (mi.n_alt > 0 || mi.seqs.iter().any(|seq| seq.is_alt)) {
         w.write_all(MM2RS_ALT_MAGIC)?;
         w.write_all(&(mi.seqs.len() as u32).to_le_bytes())?;
         let alt_flags: Vec<u8> = mi.seqs.iter().map(|s| s.is_alt as u8).collect();
         w.write_all(&alt_flags)?;
     }
-    if let Some(jump_db) = &mi.jump_db {
-        w.write_all(MM2RS_JUMP_MAGIC)?;
-        w.write_all(&(jump_db.jumps.len() as u32).to_le_bytes())?;
-        for jumps in &jump_db.jumps {
-            w.write_all(&(jumps.len() as u32).to_le_bytes())?;
-            for jump in jumps {
-                w.write_all(&jump.off.to_le_bytes())?;
-                w.write_all(&jump.off2.to_le_bytes())?;
-                w.write_all(&jump.cnt.to_le_bytes())?;
-                w.write_all(&jump.strand.to_le_bytes())?;
-                w.write_all(&jump.flag.to_le_bytes())?;
+    if write_extensions {
+        if let Some(jump_db) = &mi.jump_db {
+            w.write_all(MM2RS_JUMP_MAGIC)?;
+            w.write_all(&(jump_db.jumps.len() as u32).to_le_bytes())?;
+            for jumps in &jump_db.jumps {
+                w.write_all(&(jumps.len() as u32).to_le_bytes())?;
+                for jump in jumps {
+                    w.write_all(&jump.off.to_le_bytes())?;
+                    w.write_all(&jump.off2.to_le_bytes())?;
+                    w.write_all(&jump.cnt.to_le_bytes())?;
+                    w.write_all(&jump.strand.to_le_bytes())?;
+                    w.write_all(&jump.flag.to_le_bytes())?;
+                }
             }
         }
     }
@@ -146,12 +159,84 @@ fn u64_slice_as_bytes(s: &[u64]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
 }
 
+#[cfg(target_endian = "little")]
+#[inline]
+fn u32_slice_as_bytes_mut(s: &mut [u32]) -> &mut [u8] {
+    unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr() as *mut u8, std::mem::size_of_val(s)) }
+}
+
+#[cfg(target_endian = "little")]
+#[inline]
+fn u64_slice_as_bytes_mut(s: &mut [u64]) -> &mut [u8] {
+    unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr() as *mut u8, std::mem::size_of_val(s)) }
+}
+
+#[cfg(target_endian = "little")]
+fn read_u32_array<R: Read>(r: &mut R, n: usize) -> io::Result<Vec<u32>> {
+    let mut v = vec![0u32; n];
+    r.read_exact(u32_slice_as_bytes_mut(&mut v))?;
+    Ok(v)
+}
+
+#[cfg(not(target_endian = "little"))]
+fn read_u32_array<R: Read>(r: &mut R, n: usize) -> io::Result<Vec<u32>> {
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mut buf = [0u8; 4];
+        r.read_exact(&mut buf)?;
+        v.push(u32::from_le_bytes(buf));
+    }
+    Ok(v)
+}
+
+#[cfg(target_endian = "little")]
+fn read_u64_array<R: Read>(r: &mut R, n: usize) -> io::Result<Vec<u64>> {
+    let mut v = vec![0u64; n];
+    r.read_exact(u64_slice_as_bytes_mut(&mut v))?;
+    Ok(v)
+}
+
+#[cfg(not(target_endian = "little"))]
+fn read_u64_array<R: Read>(r: &mut R, n: usize) -> io::Result<Vec<u64>> {
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mut buf = [0u8; 8];
+        r.read_exact(&mut buf)?;
+        v.push(u64::from_le_bytes(buf));
+    }
+    Ok(v)
+}
+
 /// Load an index from a binary .mmi file. Matches mm_idx_load().
 ///
 /// # Parameters
 /// * `r` - source reader positioned at start of an .mmi stream
 pub fn idx_load<R: Read>(r: &mut R) -> io::Result<Option<MmIdx>> {
-    let mut r = BufReader::new(r);
+    idx_load_core(r)
+}
+
+/// Load an index from a Rust-extended stream, preserving optional ALT/JUMP
+/// metadata. The caller must keep the `BufRead` wrapper alive when reading
+/// concatenated index parts so extension probing cannot discard buffered bytes.
+pub fn idx_load_with_extensions<R: BufRead>(r: &mut R) -> io::Result<Option<MmIdx>> {
+    idx_load_buf_inner(r, true)
+}
+
+pub(crate) fn idx_load_buf<R: BufRead>(r: &mut R) -> io::Result<Option<MmIdx>> {
+    idx_load_buf_inner(r, true)
+}
+
+fn idx_load_buf_inner<R: BufRead>(r: &mut R, read_extensions: bool) -> io::Result<Option<MmIdx>> {
+    let Some(mut mi) = idx_load_core(r)? else {
+        return Ok(None);
+    };
+    if read_extensions {
+        read_optional_extensions(r, &mut mi)?;
+    }
+    Ok(Some(mi))
+}
+
+fn idx_load_core<R: Read>(r: &mut R) -> io::Result<Option<MmIdx>> {
     // Magic
     let mut magic = [0u8; 4];
     if r.read_exact(&mut magic).is_err() {
@@ -161,12 +246,8 @@ pub fn idx_load<R: Read>(r: &mut R) -> io::Result<Option<MmIdx>> {
         return Ok(None);
     }
     // Header
-    let mut header = [0u32; 5];
-    for h in &mut header {
-        let mut buf = [0u8; 4];
-        r.read_exact(&mut buf)?;
-        *h = u32::from_le_bytes(buf);
-    }
+    let header_vec = read_u32_array(r, 5)?;
+    let header: [u32; 5] = header_vec.try_into().unwrap();
     let [w, k, b, n_seq, flag] = header;
     let idx_flags = IdxFlags::from_bits_truncate(flag as i32);
 
@@ -201,28 +282,31 @@ pub fn idx_load<R: Read>(r: &mut R) -> io::Result<Option<MmIdx>> {
     for bucket in &mut mi.buckets {
         let mut n_buf = [0u8; 4];
         r.read_exact(&mut n_buf)?;
-        let n = i32::from_le_bytes(n_buf) as usize;
-        bucket.p = Vec::with_capacity(n);
-        for _ in 0..n {
-            let mut buf = [0u8; 8];
-            r.read_exact(&mut buf)?;
-            bucket.p.push(u64::from_le_bytes(buf));
+        let n = i32::from_le_bytes(n_buf);
+        if n < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "negative bucket position count",
+            ));
         }
+        let n = n as usize;
+        bucket.p = read_u64_array(r, n)?;
         let mut size_buf = [0u8; 4];
         r.read_exact(&mut size_buf)?;
         let size = u32::from_le_bytes(size_buf) as usize;
         if size > 0 {
             let mut h = hashbrown::HashMap::with_capacity(size);
-            for _ in 0..size {
-                let mut kv = [0u8; 16];
-                r.read_exact(&mut kv)?;
-                let mut key = u64::from_le_bytes(kv[0..8].try_into().unwrap());
-                let val = u64::from_le_bytes(kv[8..16].try_into().unwrap());
+            let kv = read_u64_array(
+                r,
+                size.checked_mul(2).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "bucket hash is too large")
+                })?,
+            )?;
+            for pair in kv.chunks_exact(2) {
+                let key = pair[0];
+                let val = pair[1];
                 if key & 1 != 0 {
-                    key &= !1;
-                    let offset = bucket.p.len() as u64;
-                    bucket.p.push(val);
-                    h.insert(key, (offset << 32) | 1);
+                    h.insert(key, val);
                     continue;
                 }
                 h.insert(key, val);
@@ -234,29 +318,24 @@ pub fn idx_load<R: Read>(r: &mut R) -> io::Result<Option<MmIdx>> {
     // Packed sequence
     if !idx_flags.contains(IdxFlags::NO_SEQ) {
         let n_words = (sum_len.div_ceil(8)) as usize;
-        mi.packed_seq = Vec::with_capacity(n_words);
-        for _ in 0..n_words {
-            let mut buf = [0u8; 4];
-            r.read_exact(&mut buf)?;
-            mi.packed_seq.push(u32::from_le_bytes(buf));
-        }
+        mi.packed_seq = read_u32_array(r, n_words)?;
     }
-    read_optional_extensions(&mut r, &mut mi)?;
 
     Ok(Some(mi))
 }
 
-fn read_optional_extensions<R: Read>(r: &mut R, mi: &mut MmIdx) -> io::Result<()> {
+fn read_optional_extensions<R: BufRead>(r: &mut R, mi: &mut MmIdx) -> io::Result<()> {
     loop {
-        let mut magic = [0u8; 4];
-        match r.read_exact(&mut magic) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) => return Err(e),
+        let buf = r.fill_buf()?;
+        if buf.len() < 4 {
+            return Ok(());
         }
+        let magic = [buf[0], buf[1], buf[2], buf[3]];
         if &magic == MM2RS_ALT_MAGIC {
+            r.consume(4);
             read_alt_extension(r, mi)?;
         } else if &magic == MM2RS_JUMP_MAGIC {
+            r.consume(4);
             read_jump_extension(r, mi)?;
         } else {
             return Ok(());
@@ -372,6 +451,38 @@ mod tests {
     }
 
     #[test]
+    fn test_dump_load_keeps_singletons_out_of_bucket_positions() {
+        let mut mi = MmIdx::new(1, 1, 0, IdxFlags::NO_SEQ);
+        mi.seqs.push(IdxSeq {
+            name: "seq1".to_string(),
+            offset: 0,
+            len: 8,
+            is_alt: false,
+        });
+        let minier = 0x123u64;
+        let pos = 42u64;
+        mi.buckets[0].add(crate::types::Mm128::new((minier << 8) | 1, pos));
+        mi.buckets[0].post_process(0);
+        assert!(mi.buckets[0].p.is_empty());
+
+        let mut buf = Vec::new();
+        idx_dump(&mut buf, &mi).unwrap();
+
+        let mut cursor = io::Cursor::new(buf);
+        let loaded = idx_load(&mut cursor).unwrap().unwrap();
+        let key = minier << 1;
+        let (n, positions) = loaded.get(minier);
+        assert_eq!(n, 1);
+        assert_eq!(positions, &[pos]);
+        assert!(loaded.buckets[0].p.is_empty());
+        assert!(loaded.buckets[0]
+            .h
+            .as_ref()
+            .unwrap()
+            .contains_key(&(key | 1)));
+    }
+
+    #[test]
     fn test_dump_load_roundtrip_preserves_alt() {
         let seqs: Vec<&[u8]> = vec![
             b"ACGTACGTACGTACGTACGTACGTACGTACGT",
@@ -384,13 +495,43 @@ mod tests {
 
         let mut buf = Vec::new();
         idx_dump(&mut buf, &mi).unwrap();
+        assert!(!buf
+            .windows(MM2RS_ALT_MAGIC.len())
+            .any(|window| window == MM2RS_ALT_MAGIC));
 
-        let mut cursor = io::Cursor::new(buf);
-        let mi2 = idx_load(&mut cursor).unwrap().unwrap();
+        buf.clear();
+        idx_dump_with_extensions(&mut buf, &mi).unwrap();
+
+        let mut cursor = std::io::BufReader::new(io::Cursor::new(buf));
+        let mi2 = idx_load_with_extensions(&mut cursor).unwrap().unwrap();
 
         assert_eq!(mi2.n_alt, 1);
         assert!(!mi2.seqs[0].is_alt);
         assert!(mi2.seqs[1].is_alt);
+    }
+
+    #[test]
+    fn test_dump_truncates_overlong_name_to_one_byte_length() {
+        let seqs: Vec<&[u8]> = vec![b"ACGTACGTACGTACGT"];
+        let long_name = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".repeat(12);
+        let names = vec![long_name.as_str()];
+        let mi = MmIdx::build_from_str(10, 15, false, 14, &seqs, Some(&names)).unwrap();
+
+        let mut buf = Vec::new();
+        idx_dump(&mut buf, &mi).unwrap();
+
+        let mut cursor = std::io::BufReader::new(io::Cursor::new(buf));
+        let mi2 = idx_load_with_extensions(&mut cursor).unwrap().unwrap();
+        let expected_len = long_name.len() as u8 as usize;
+
+        assert_eq!(mi2.seqs.len(), 1);
+        assert_eq!(mi2.seqs[0].name, &long_name[..expected_len]);
+        assert_eq!(mi2.seqs[0].len, 16);
+        let mut orig_seq = vec![0u8; 16];
+        let mut loaded_seq = vec![0u8; 16];
+        mi.getseq(0, 0, 16, &mut orig_seq);
+        mi2.getseq(0, 0, 16, &mut loaded_seq);
+        assert_eq!(orig_seq, loaded_seq);
     }
 
     #[test]
@@ -419,9 +560,15 @@ mod tests {
 
         let mut buf = Vec::new();
         idx_dump(&mut buf, &mi).unwrap();
+        assert!(!buf
+            .windows(MM2RS_JUMP_MAGIC.len())
+            .any(|window| window == MM2RS_JUMP_MAGIC));
 
-        let mut cursor = io::Cursor::new(buf);
-        let mi2 = idx_load(&mut cursor).unwrap().unwrap();
+        buf.clear();
+        idx_dump_with_extensions(&mut buf, &mi).unwrap();
+
+        let mut cursor = std::io::BufReader::new(io::Cursor::new(buf));
+        let mi2 = idx_load_with_extensions(&mut cursor).unwrap().unwrap();
         let jump_db = mi2.jump_db.as_ref().unwrap();
         assert_eq!(jump_db.jumps.len(), 1);
         assert_eq!(jump_db.jumps[0].len(), 2);
@@ -443,5 +590,23 @@ mod tests {
         f2.write_all(b"NOPE").unwrap();
         f2.flush().unwrap();
         assert!(!is_idx_file(f2.path().to_str().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn test_public_idx_load_does_not_consume_next_concatenated_part() {
+        let mi1 =
+            MmIdx::build_from_str(5, 4, false, 10, &[b"ACGTACGT" as &[u8]], Some(&["r1"])).unwrap();
+        let mi2 =
+            MmIdx::build_from_str(5, 4, false, 10, &[b"TGCATGCA" as &[u8]], Some(&["r2"])).unwrap();
+        let mut buf = Vec::new();
+        idx_dump(&mut buf, &mi1).unwrap();
+        idx_dump(&mut buf, &mi2).unwrap();
+
+        let mut cursor = io::Cursor::new(buf);
+        let part1 = idx_load(&mut cursor).unwrap().unwrap();
+        let part2 = idx_load(&mut cursor).unwrap().unwrap();
+
+        assert_eq!(part1.seqs[0].name, "r1");
+        assert_eq!(part2.seqs[0].name, "r2");
     }
 }

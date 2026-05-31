@@ -6,17 +6,14 @@ use std::fmt::Write;
 /// Compute "event identity" of an alignment used for the `de:f` PAF tag.
 ///
 /// Defined as `mlen / (blen + n_ambi - n_gap + n_gapo)` when CIGAR is present, so
-/// long insertions/deletions count as single events. Falls back to `mlen/blen` when
-/// no CIGAR is attached.
+/// long insertions/deletions count as single events. Returns upstream's `-1.0`
+/// sentinel when no CIGAR is attached.
 ///
 /// # Parameters
 /// * `r` - mapping region (reads `mlen`, `blen`, and optional CIGAR via `extra`)
 pub fn event_identity(r: &AlignReg) -> f64 {
-    if r.blen == 0 {
-        return 0.0;
-    }
     let Some(extra) = r.extra.as_ref() else {
-        return r.mlen as f64 / r.blen as f64;
+        return -1.0;
     };
     let mut n_gap = 0i32;
     let mut n_gapo = 0i32;
@@ -81,10 +78,12 @@ fn write_tags(s: &mut String, r: &AlignReg) {
     }
 }
 
-/// Format a single PAF record. Matches `mm_write_paf4()` from `format.c`.
+/// Format the core fields and context-free tags for a single PAF record.
 ///
 /// Returns the PAF line without a trailing newline. When `r` is `None`, an unmapped
-/// PAF line (12 columns with `*` strand) is emitted instead.
+/// PAF line (12 columns with `*` strand) is emitted instead. Tags that require
+/// query/reference sequence context, such as `cs`, `ds`, and `MD`, are emitted by
+/// the higher-level formatting path in `map`, not this low-level line formatter.
 ///
 /// # Parameters
 /// * `mi` - minimap2 index (used to resolve target name and length)
@@ -107,7 +106,18 @@ pub fn write_paf(
     seg_idx: i32,
     comment: Option<&str>,
 ) -> String {
-    let mut s = String::with_capacity(256);
+    let cigar_cap = if flag.contains(MapFlags::OUT_CG) {
+        r.and_then(|r| r.extra.as_ref())
+            .map_or(0, |p| crate::align::cigar_text_capacity(&p.cigar.0))
+    } else {
+        0
+    };
+    let comment_cap = if flag.contains(MapFlags::COPY_COMMENT) {
+        comment.filter(|c| !c.is_empty()).map_or(0, |c| c.len() + 1)
+    } else {
+        0
+    };
+    let mut s = String::with_capacity(256 + qname.len() + cigar_cap + comment_cap);
 
     s.push_str(qname);
     if flag.contains(MapFlags::FRAG_MODE) && n_seg >= 2 && seg_idx >= 0 {
@@ -120,11 +130,6 @@ pub fn write_paf(
             write!(s, "\t{}\t0\t0\t*\t*\t0\t0\t0\t0\t0\t0", qlen).unwrap();
             if rep_len >= 0 {
                 write!(s, "\trl:i:{}", rep_len).unwrap();
-            }
-            if flag.contains(MapFlags::COPY_COMMENT) {
-                if let Some(comment) = comment.filter(|c| !c.is_empty()) {
-                    write!(s, "\t{}", comment).unwrap();
-                }
             }
             return s;
         }
@@ -242,7 +247,22 @@ mod tests {
             0,
             Some("comment text"),
         );
-        assert!(line.ends_with("\tcomment text"));
+        assert_eq!(line, "read1\t100\t0\t0\t*\t*\t0\t0\t0\t0\t0\t0");
+    }
+
+    #[test]
+    fn test_write_paf_no_hit_fragment_mode_appends_segment_suffix() {
+        let mi = MmIdx::build_from_str(
+            5,
+            10,
+            false,
+            10,
+            &[b"ACGTACGTACGT" as &[u8]],
+            Some(&["ref1"]),
+        )
+        .unwrap();
+        let line = write_paf(&mi, "frag", 100, None, MapFlags::FRAG_MODE, -1, 2, 0, None);
+        assert_eq!(line, "frag/1\t100\t0\t0\t*\t*\t0\t0\t0\t0\t0\t0");
     }
 
     #[test]
@@ -294,7 +314,17 @@ mod tests {
         let mut r = AlignReg::default();
         r.mlen = 90;
         r.blen = 100;
+        r.extra = Some(Box::new(crate::types::AlignExtra::default()));
         let id = event_identity(&r);
         assert!((id - 0.9).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_event_identity_without_cigar_matches_upstream_sentinel() {
+        let mut r = AlignReg::default();
+        r.mlen = 90;
+        r.blen = 100;
+
+        assert_eq!(event_identity(&r), -1.0);
     }
 }

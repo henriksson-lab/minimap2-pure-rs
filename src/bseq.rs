@@ -15,7 +15,6 @@ pub struct BseqRecord {
 pub struct BseqFile {
     reader: Box<dyn BufRead>,
     buf: String,
-    is_fastq: bool,
     /// Stashed header line for FASTA multi-line reading.
     stashed_header: Option<String>,
     eof: bool,
@@ -27,44 +26,23 @@ impl BseqFile {
     /// # Parameters
     /// * `path` - input filename, or "-" for stdin
     pub fn open(path: &str) -> io::Result<Self> {
-        let file: Box<dyn Read> = if path == "-" {
+        let raw: Box<dyn Read> = if path == "-" {
             Box::new(io::stdin())
         } else {
-            let f = std::fs::File::open(path)?;
-            let mut peek = [0u8; 2];
-            let mut f = io::BufReader::with_capacity(1 << 20, f);
-            let n = f.read(&mut peek)?;
-            if n >= 2 && peek[0] == 0x1f && peek[1] == 0x8b {
-                let chain = io::Cursor::new(peek[..n].to_vec()).chain(f);
-                Box::new(GzDecoder::new(chain))
-            } else {
-                let chain = io::Cursor::new(peek[..n].to_vec()).chain(f);
-                Box::new(chain)
-            }
+            Box::new(std::fs::File::open(path)?)
         };
+        let file = open_maybe_gzip(raw)?;
         let mut reader = io::BufReader::with_capacity(1 << 20, file);
 
-        // Read first line to detect format
-        let mut first_line = String::new();
-        let n = reader.read_line(&mut first_line)?;
-        if n == 0 {
-            return Ok(Self {
-                reader: Box::new(reader),
-                buf: String::new(),
-                is_fastq: false,
-                stashed_header: None,
-                eof: true,
-            });
-        }
-        let is_fastq = first_line.starts_with('@');
-        let stashed_header = Some(first_line.trim_end().to_string());
+        // kseq_read() skips bytes until the first FASTA/FASTQ header marker.
+        let stashed_header = read_next_header(&mut reader)?;
+        let eof = stashed_header.is_none();
 
         Ok(Self {
             reader: Box::new(reader),
             buf: String::new(),
-            is_fastq,
             stashed_header,
-            eof: false,
+            eof,
         })
     }
 
@@ -84,12 +62,11 @@ impl BseqFile {
         let header = match self.stashed_header.take() {
             Some(h) => h,
             None => {
-                let n = self.read_line()?;
-                if n == 0 {
+                let Some(h) = read_next_header(&mut self.reader)? else {
                     self.eof = true;
                     return Ok(None);
-                }
-                self.buf.trim_end().to_string()
+                };
+                h
             }
         };
 
@@ -106,26 +83,39 @@ impl BseqFile {
         };
         let (name, comment) = parse_header(header_content);
 
-        if self.is_fastq {
-            // FASTQ: single line seq, +, qual
+        let mut seq = Vec::new();
+        let mut has_qual = false;
+        loop {
             let n = self.read_line()?;
             if n == 0 {
                 self.eof = true;
-                return Ok(None);
+                break;
             }
-            let mut seq: Vec<u8> = self.buf.trim_end().as_bytes().to_vec();
-            u_to_t(&mut seq);
+            let line = trim_line_ending(&self.buf).to_string();
+            if line.starts_with('>') || line.starts_with('@') {
+                self.stashed_header = Some(line);
+                break;
+            }
+            if line.starts_with('+') {
+                has_qual = true;
+                break;
+            }
+            seq.extend_from_slice(line.as_bytes());
+        }
+        u_to_t(&mut seq);
 
-            // Read + line
-            self.read_line()?;
-
-            // Read quality line
-            let n = self.read_line()?;
-            let qual = if n > 0 {
-                self.buf.trim_end().as_bytes().to_vec()
-            } else {
-                Vec::new()
-            };
+        let mut qual = Vec::new();
+        if has_qual {
+            // Quality may be wrapped. kseq keeps reading quality lines until
+            // the sequence length is met, then rejects length mismatch.
+            while qual.len() < seq.len() {
+                let n = self.read_line()?;
+                if n == 0 {
+                    self.eof = true;
+                    break;
+                }
+                qual.extend_from_slice(trim_line_ending(&self.buf).as_bytes());
+            }
 
             // Match C's kseq_read behavior: a FASTQ record with qual shorter
             // than seq (truncated file / corruption) returns ret<-1 and
@@ -144,43 +134,16 @@ impl BseqFile {
                 self.eof = true;
                 return Ok(None);
             }
-
-            let l_seq = seq.len();
-            Ok(Some(BseqRecord {
-                name,
-                seq,
-                qual,
-                comment,
-                l_seq,
-            }))
-        } else {
-            // FASTA: multi-line sequence until next > or EOF
-            let mut seq = Vec::new();
-            loop {
-                let n = self.read_line()?;
-                if n == 0 {
-                    self.eof = true;
-                    break;
-                }
-                let line = self.buf.trim_end().to_string();
-                if line.starts_with('>') {
-                    // Next record header — stash it
-                    self.stashed_header = Some(line);
-                    break;
-                }
-                let mut line_bytes = line.into_bytes();
-                u_to_t(&mut line_bytes);
-                seq.extend_from_slice(&line_bytes);
-            }
-            let l_seq = seq.len();
-            Ok(Some(BseqRecord {
-                name,
-                seq,
-                qual: Vec::new(),
-                comment,
-                l_seq,
-            }))
         }
+
+        let l_seq = seq.len();
+        Ok(Some(BseqRecord {
+            name,
+            seq,
+            qual,
+            comment,
+            l_seq,
+        }))
     }
 
     /// Read a batch of sequences up to chunk_size total bases.
@@ -214,6 +177,37 @@ impl BseqFile {
     }
 }
 
+fn read_next_header<R: BufRead + ?Sized>(reader: &mut R) -> io::Result<Option<String>> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if let Some(pos) = line.find(['>', '@']) {
+            return Ok(Some(trim_line_ending(&line[pos..]).to_string()));
+        }
+    }
+}
+
+fn trim_line_ending(s: &str) -> &str {
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    s.strip_suffix('\r').unwrap_or(s)
+}
+
+fn open_maybe_gzip<R: Read + 'static>(raw: R) -> io::Result<Box<dyn Read>> {
+    let mut peek = [0u8; 2];
+    let mut raw = io::BufReader::with_capacity(1 << 20, raw);
+    let n = raw.read(&mut peek)?;
+    let chain = io::Cursor::new(peek[..n].to_vec()).chain(raw);
+    if n >= 2 && peek[0] == 0x1f && peek[1] == 0x8b {
+        Ok(Box::new(GzDecoder::new(chain)))
+    } else {
+        Ok(Box::new(chain))
+    }
+}
+
 /// Convert U/u to T/t in sequence.
 fn u_to_t(seq: &mut [u8]) {
     for b in seq.iter_mut() {
@@ -233,6 +227,8 @@ fn parse_header(s: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
     use std::io::Write;
 
     fn write_temp_file(content: &[u8]) -> tempfile::NamedTempFile {
@@ -262,6 +258,54 @@ mod tests {
     }
 
     #[test]
+    fn test_skips_leading_non_header_text_like_kseq() {
+        let content = b"\nnot a record yet\n>seq1\nACGT\n";
+        let f = write_temp_file(content);
+        let mut reader = BseqFile::open(f.path().to_str().unwrap()).unwrap();
+
+        let rec = reader.read_record().unwrap().unwrap();
+        assert_eq!(rec.name, "seq1");
+        assert_eq!(rec.seq, b"ACGT");
+        assert!(reader.read_record().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_finds_header_marker_inside_leading_text_like_kseq() {
+        let content = b"not a record yet @seq1 comment\nACGT\n";
+        let f = write_temp_file(content);
+        let mut reader = BseqFile::open(f.path().to_str().unwrap()).unwrap();
+
+        let rec = reader.read_record().unwrap().unwrap();
+        assert_eq!(rec.name, "seq1");
+        assert_eq!(rec.comment, "comment");
+        assert_eq!(rec.seq, b"ACGT");
+        assert!(reader.read_record().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_mixed_fasta_fastq_headers_are_record_local_like_kseq() {
+        let content = b">fa1\nACGT\n@fq1\nTGCA\n+\nIIII\n>fa2\nAAAA\n";
+        let f = write_temp_file(content);
+        let mut reader = BseqFile::open(f.path().to_str().unwrap()).unwrap();
+
+        let fa1 = reader.read_record().unwrap().unwrap();
+        assert_eq!(fa1.name, "fa1");
+        assert_eq!(fa1.seq, b"ACGT");
+        assert!(fa1.qual.is_empty());
+
+        let fq1 = reader.read_record().unwrap().unwrap();
+        assert_eq!(fq1.name, "fq1");
+        assert_eq!(fq1.seq, b"TGCA");
+        assert_eq!(fq1.qual, b"IIII");
+
+        let fa2 = reader.read_record().unwrap().unwrap();
+        assert_eq!(fa2.name, "fa2");
+        assert_eq!(fa2.seq, b"AAAA");
+        assert!(fa2.qual.is_empty());
+        assert!(reader.read_record().unwrap().is_none());
+    }
+
+    #[test]
     fn test_read_fastq() {
         let content = b"@read1 comment\nACGT\n+\nIIII\n@read2\nTGCA\n+\nHHHH\n";
         let f = write_temp_file(content);
@@ -278,6 +322,55 @@ mod tests {
         assert_eq!(rec2.qual, b"HHHH");
 
         assert!(reader.read_record().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_preserves_trailing_space_quality_and_comment_like_kseq() {
+        let content = b"@read1 comment  \nACGT\n+\n!! !\n";
+        let f = write_temp_file(content);
+        let mut reader = BseqFile::open(f.path().to_str().unwrap()).unwrap();
+
+        let rec = reader.read_record().unwrap().unwrap();
+        assert_eq!(rec.name, "read1");
+        assert_eq!(rec.comment, "comment  ");
+        assert_eq!(rec.seq, b"ACGT");
+        assert_eq!(rec.qual, b"!! !");
+        assert!(reader.read_record().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_read_wrapped_fastq() {
+        let content = b"@read1 comment\nACGU\nacgu\n+\nIIII\nHHHH\n@read2\nTG\nCA\n+\nHH\nHH\n";
+        let f = write_temp_file(content);
+        let mut reader = BseqFile::open(f.path().to_str().unwrap()).unwrap();
+
+        let rec1 = reader.read_record().unwrap().unwrap();
+        assert_eq!(rec1.name, "read1");
+        assert_eq!(rec1.comment, "comment");
+        assert_eq!(rec1.seq, b"ACGTacgt");
+        assert_eq!(rec1.qual, b"IIIIHHHH");
+        assert_eq!(rec1.l_seq, 8);
+
+        let rec2 = reader.read_record().unwrap().unwrap();
+        assert_eq!(rec2.name, "read2");
+        assert_eq!(rec2.seq, b"TGCA");
+        assert_eq!(rec2.qual, b"HHHH");
+
+        assert!(reader.read_record().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_gzip_stream_auto_detects_without_seek() {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(b">seq1\nACGT\n").unwrap();
+        let compressed = gz.finish().unwrap();
+
+        let file = open_maybe_gzip(io::Cursor::new(compressed)).unwrap();
+        let mut reader = io::BufReader::new(file);
+        let mut text = String::new();
+        reader.read_to_string(&mut text).unwrap();
+
+        assert_eq!(text, ">seq1\nACGT\n");
     }
 
     #[test]

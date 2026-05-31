@@ -1,5 +1,6 @@
 pub mod bucket;
 pub mod io;
+pub mod reader;
 pub mod split;
 
 use crate::bseq::{BseqFile, BseqRecord};
@@ -157,8 +158,10 @@ impl MmIdx {
         let mut h = HashMap::with_capacity(self.seqs.len());
         let mut has_dup = false;
         for (i, seq) in self.seqs.iter().enumerate() {
-            if h.insert(seq.name.clone(), i as u32).is_some() {
+            if h.contains_key(&seq.name) {
                 has_dup = true;
+            } else {
+                h.insert(seq.name.clone(), i as u32);
             }
         }
         self.name_map = Some(h);
@@ -211,12 +214,12 @@ impl MmIdx {
         for b in &self.buckets {
             if let Some(h) = &b.h {
                 n_keys += h.len() as i64;
-                for (&_key, &val) in h.iter() {
-                    let count = val as u32;
-                    if count == 1 {
+                for (&key, &val) in h.iter() {
+                    if key & 1 != 0 {
                         sum_occ += 1;
                         n_singletons += 1;
                     } else {
+                        let count = val as u32;
                         sum_occ += count as u64;
                     }
                 }
@@ -281,10 +284,29 @@ impl MmIdx {
         batch_size: u64,
     ) -> std::io::Result<Option<Self>> {
         let mut fp = BseqFile::open(path)?;
+        Self::build_next_from_bseq(
+            &mut fp,
+            w,
+            k,
+            bucket_bits,
+            flag,
+            mini_batch_size,
+            batch_size,
+        )
+    }
+
+    pub(crate) fn build_next_from_bseq(
+        fp: &mut BseqFile,
+        w: i32,
+        k: i32,
+        bucket_bits: i16,
+        flag: IdxFlags,
+        mini_batch_size: i64,
+        batch_size: u64,
+    ) -> std::io::Result<Option<Self>> {
         if fp.is_eof() {
             return Ok(None);
         }
-
         let mut mi = MmIdx::new(w, k, bucket_bits as i32, flag);
         let is_hpc = flag.contains(IdxFlags::HPC);
         let store_seq = !flag.contains(IdxFlags::NO_SEQ);
@@ -596,18 +618,16 @@ impl MmIdx {
         let mut n_alt = 0usize;
         for line in reader.lines() {
             let line = line?;
-            let Some(name) = line.split_whitespace().next() else {
-                continue;
-            };
+            let name = line
+                .find(|c: char| c.is_ascii_whitespace())
+                .map_or(line.as_str(), |i| &line[..i]);
             if let Some(id) = self.name2id(name) {
                 let seq = &mut self.seqs[id as usize];
-                if !seq.is_alt {
-                    seq.is_alt = true;
-                    n_alt += 1;
-                }
+                seq.is_alt = true;
+                n_alt += 1;
             }
         }
-        self.n_alt = self.seqs.iter().filter(|seq| seq.is_alt).count() as i32;
+        self.n_alt = n_alt as i32;
         Ok(n_alt)
     }
 }
@@ -659,6 +679,59 @@ mod tests {
         assert_eq!(n, 1);
         assert_eq!(mi.n_alt, 1);
         assert!(!mi.seqs[0].is_alt);
+        assert!(mi.seqs[1].is_alt);
+    }
+
+    #[test]
+    fn test_read_alt_file_counts_duplicate_matching_lines() {
+        use std::io::Write;
+
+        let seqs: Vec<&[u8]> = vec![b"ACGTACGTACGT", b"TGCATGCATGCA"];
+        let names = vec!["chr1", "chr1_alt"];
+        let mut mi = MmIdx::build_from_str(5, 10, false, 10, &seqs, Some(&names)).unwrap();
+
+        let mut alt = tempfile::NamedTempFile::new().unwrap();
+        writeln!(alt, "chr1_alt").unwrap();
+        writeln!(alt, "chr1_alt duplicate").unwrap();
+        writeln!(alt, "missing").unwrap();
+        alt.flush().unwrap();
+
+        let n = mi.read_alt_file(alt.path().to_str().unwrap()).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(mi.n_alt, 2);
+        assert!(!mi.seqs[0].is_alt);
+        assert!(mi.seqs[1].is_alt);
+    }
+
+    #[test]
+    fn test_index_names_preserves_first_duplicate_name_binding() {
+        let seqs: Vec<&[u8]> = vec![b"ACGTACGTACGT", b"TGCATGCATGCA"];
+        let names = vec!["dup", "dup"];
+        let mut mi = MmIdx::build_from_str(5, 10, false, 10, &seqs, Some(&names)).unwrap();
+
+        mi.name_map = None;
+        assert!(mi.index_names());
+
+        assert_eq!(mi.name2id("dup"), Some(0));
+    }
+
+    #[test]
+    fn test_read_alt_file_does_not_skip_leading_whitespace() {
+        use std::io::Write;
+
+        let seqs: Vec<&[u8]> = vec![b"ACGTACGTACGT", b"TGCATGCATGCA"];
+        let names = vec!["chr1", "chr1_alt"];
+        let mut mi = MmIdx::build_from_str(5, 10, false, 10, &seqs, Some(&names)).unwrap();
+
+        let mut alt = tempfile::NamedTempFile::new().unwrap();
+        writeln!(alt, " chr1_alt").unwrap();
+        writeln!(alt, "\tchr1_alt").unwrap();
+        writeln!(alt, "chr1_alt").unwrap();
+        alt.flush().unwrap();
+
+        let n = mi.read_alt_file(alt.path().to_str().unwrap()).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(mi.n_alt, 1);
         assert!(mi.seqs[1].is_alt);
     }
 

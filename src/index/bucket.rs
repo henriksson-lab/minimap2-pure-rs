@@ -51,43 +51,52 @@ impl IdxBucket {
         // Sort by minimizer hash (x field)
         radix_sort_mm128(&mut self.build_buf);
 
-        // Count distinct keys and total positions (singletons + multi-hit all go into p)
+        // Count distinct keys and positions that need the shared p array.
         let n = self.build_buf.len();
         let mut n_keys = 0u32;
+        let mut n_multi_pos = 0usize;
+        let mut run_len = 1usize;
         for j in 1..=n {
             if j == n || self.build_buf[j].x >> 8 != self.build_buf[j - 1].x >> 8 {
                 n_keys += 1;
+                if run_len > 1 {
+                    n_multi_pos += run_len;
+                }
+                run_len = 1;
+            } else {
+                run_len += 1;
             }
         }
 
-        // Build hash table and position array — all entries stored in p
+        // Build hash table and multi-hit position array. Singletons stay in h
+        // with the low key bit set, matching minimap2's compact bucket form.
         let mut h: HashMap<u64, u64> = HashMap::with_capacity(n_keys as usize);
-        self.p = vec![0u64; n]; // all positions go into p (singletons too)
+        self.p = vec![0u64; n_multi_pos];
 
         let mut start_a = 0usize;
         let mut start_p = 0usize;
-        let mut run_len = 1usize;
+        run_len = 1;
         for j in 1..=n {
             if j == n || self.build_buf[j].x >> 8 != self.build_buf[j - 1].x >> 8 {
                 let last = &self.build_buf[j - 1];
                 let key = (last.x >> 8 >> bucket_bits as u64) << 1;
-                // Copy positions to p array (including singletons)
-                for k in 0..run_len {
-                    self.p[start_p + k] = self.build_buf[start_a + k].y;
-                }
-                if run_len > 1 {
+                if run_len == 1 {
+                    h.insert(key | 1, self.build_buf[start_a].y);
+                } else {
+                    for k in 0..run_len {
+                        self.p[start_p + k] = self.build_buf[start_a + k].y;
+                    }
                     radix_sort_u64(&mut self.p[start_p..start_p + run_len]);
+                    h.insert(key, ((start_p as u64) << 32) | run_len as u64);
+                    start_p += run_len;
                 }
-                // Unified format: value = (offset << 32) | count
-                h.insert(key, ((start_p as u64) << 32) | run_len as u64);
-                start_p += run_len;
                 start_a = j;
                 run_len = 1;
             } else {
                 run_len += 1;
             }
         }
-        debug_assert_eq!(n, start_p);
+        debug_assert_eq!(n_multi_pos, start_p);
 
         self.h = Some(h);
         // Clear build buffer
@@ -106,11 +115,13 @@ impl IdxBucket {
             Some(h) => h,
             None => return (0, &[]),
         };
-        // Single lookup — all entries (singletons + multi) use same key format
         if let Some(&val) = h.get(&minier_key) {
             let offset = (val >> 32) as usize;
             let count = (val as u32) as usize;
             return (count as i32, &self.p[offset..offset + count]);
+        }
+        if let Some(pos) = h.get(&(minier_key | 1)) {
+            return (1, std::slice::from_ref(pos));
         }
         (0, &[])
     }
@@ -123,8 +134,12 @@ impl IdxBucket {
     /// Iterate over all entries, yielding (count) for each minimizer.
     pub fn iter_counts(&self) -> impl Iterator<Item = u32> + '_ {
         self.h.iter().flat_map(|h| {
-            h.iter().map(|(&_key, &val)| {
-                val as u32 // count is in lower 32 bits
+            h.iter().map(|(&key, &val)| {
+                if key & 1 != 0 {
+                    1
+                } else {
+                    val as u32 // count is in lower 32 bits
+                }
             })
         })
     }
@@ -143,8 +158,10 @@ mod tests {
         b.post_process(14);
         assert!(b.h.is_some());
         assert_eq!(b.n_keys(), 1);
+        assert!(b.p.is_empty());
         // Lookup singleton
         let key = (hash >> 8 >> 14) << 1;
+        assert!(b.h.as_ref().unwrap().contains_key(&(key | 1)));
         let (n, positions) = b.get(key);
         assert_eq!(n, 1);
         assert_eq!(positions.len(), 1);
