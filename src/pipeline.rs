@@ -2500,52 +2500,15 @@ pub fn map_file_pe_paf(
         n_pairs += pairs.len();
 
         let start = Instant::now();
-        let results: Vec<_> = pool.install(|| {
+        let buffers: Vec<String> = pool.install(|| {
             pairs
-                .par_iter()
-                .map(|(rec1, rec2)| {
-                    let (seq1, seq2, rev1, rev2) =
-                        oriented_pair_sequences(opt, &rec1.seq, &rec2.seq);
-                    let frag_results = map_pair_queries(
-                        mi,
-                        opt,
-                        &rec1.name,
-                        &rec2.name,
-                        &rec1.name,
-                        &[seq1.as_ref(), seq2.as_ref()],
-                    );
-                    let mut results = frag_results.into_iter();
-                    let mut res1 = results.next().unwrap_or_else(|| map::MapResult {
-                        regs: Vec::new(),
-                        rep_len: 0,
-                        frag_gap: opt.max_gap,
-                    });
-                    let mut res2 = results.next().unwrap_or_else(|| map::MapResult {
-                        regs: Vec::new(),
-                        rep_len: 0,
-                        frag_gap: opt.max_gap,
-                    });
-                    restore_pair_orientation(&mut res1, rec1.l_seq as i32, rev1);
-                    restore_pair_orientation(&mut res2, rec2.l_seq as i32, rev2);
-                    let name1 = format!("{}/1", rec1.name);
-                    let name2 = format!("{}/2", rec2.name);
-                    let mut lines = map::format_paf_with_comment(
-                        mi,
-                        opt,
-                        &name1,
-                        &rec1.seq,
-                        Some(&rec1.comment),
-                        &res1,
-                    );
-                    lines.extend(map::format_paf_with_comment(
-                        mi,
-                        opt,
-                        &name2,
-                        &rec2.seq,
-                        Some(&rec2.comment),
-                        &res2,
-                    ));
-                    lines
+                .par_chunks(64)
+                .map(|chunk| {
+                    let mut buffer = String::with_capacity(chunk.len() * 512);
+                    for (rec1, rec2) in chunk {
+                        append_pair_paf_into(&mut buffer, mi, opt, rec1, rec2);
+                    }
+                    buffer
                 })
                 .collect()
         });
@@ -2554,10 +2517,8 @@ pub fn map_file_pe_paf(
         }
 
         let start = Instant::now();
-        for lines in &results {
-            for line in lines {
-                writeln!(out, "{}", line)?;
-            }
+        for buffer in &buffers {
+            out.write_all(buffer.as_bytes())?;
         }
         if phase_timing {
             write_time += start.elapsed();
@@ -2666,6 +2627,18 @@ fn map_file_pe_paf_pipelined(
 }
 
 fn format_pair_paf(mi: &MmIdx, opt: &MapOpt, rec1: &BseqRecord, rec2: &BseqRecord) -> String {
+    let mut out = String::with_capacity(512);
+    append_pair_paf_into(&mut out, mi, opt, rec1, rec2);
+    out
+}
+
+fn append_pair_paf_into(
+    out: &mut String,
+    mi: &MmIdx,
+    opt: &MapOpt,
+    rec1: &BseqRecord,
+    rec2: &BseqRecord,
+) {
     let (seq1, seq2, rev1, rev2) = oriented_pair_sequences(opt, &rec1.seq, &rec2.seq);
     let frag_results = map_pair_queries(
         mi,
@@ -2689,12 +2662,11 @@ fn format_pair_paf(mi: &MmIdx, opt: &MapOpt, rec1: &BseqRecord, rec2: &BseqRecor
     restore_pair_orientation(&mut res1, rec1.l_seq as i32, rev1);
     restore_pair_orientation(&mut res2, rec2.l_seq as i32, rev2);
 
-    let mut out = String::with_capacity(512);
     let mut name1 = String::with_capacity(rec1.name.len() + 2);
     name1.push_str(&rec1.name);
     name1.push_str("/1");
     map::format_paf_segment_into(
-        &mut out,
+        out,
         mi,
         opt,
         &name1,
@@ -2708,7 +2680,7 @@ fn format_pair_paf(mi: &MmIdx, opt: &MapOpt, rec1: &BseqRecord, rec2: &BseqRecor
     name2.push_str(&rec2.name);
     name2.push_str("/2");
     map::format_paf_segment_into(
-        &mut out,
+        out,
         mi,
         opt,
         &name2,
@@ -2718,7 +2690,6 @@ fn format_pair_paf(mi: &MmIdx, opt: &MapOpt, rec1: &BseqRecord, rec2: &BseqRecor
         0,
         0,
     );
-    out
 }
 
 /// Paired-end (R1, R2) PAF output against a split multi-part index.

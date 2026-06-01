@@ -317,7 +317,9 @@ fn test_cli_jump_and_pass1_match_on_real_data() {
     let ref_path = "data/conformance/external_small/yeast_rna/yeast.fa";
     let qry_path = "data/conformance/external_small/yeast_rna/rna.200.fq";
     let bed_path = "data/conformance/external_small/yeast_rna/junctions.bed";
-    if !Path::new(ref_path).exists() || !Path::new(qry_path).exists() || !Path::new(bed_path).exists()
+    if !Path::new(ref_path).exists()
+        || !Path::new(qry_path).exists()
+        || !Path::new(bed_path).exists()
     {
         return;
     }
@@ -328,9 +330,14 @@ fn test_cli_jump_and_pass1_match_on_real_data() {
     );
     let pass1_out = command_stdout(
         rust_bin(),
-        &["-x", "splice", "-c", "--pass1", bed_path, ref_path, qry_path],
+        &[
+            "-x", "splice", "-c", "--pass1", bed_path, ref_path, qry_path,
+        ],
     );
-    assert_eq!(jump_out, pass1_out, "-j and --pass1 should agree on the small RNA fixture");
+    assert_eq!(
+        jump_out, pass1_out,
+        "-j and --pass1 should agree on the small RNA fixture"
+    );
 }
 
 #[test]
@@ -338,7 +345,9 @@ fn test_dumped_index_preserves_jump_db_for_mapping() {
     let ref_path = "data/conformance/external_small/yeast_rna/yeast.fa";
     let qry_path = "data/conformance/external_small/yeast_rna/rna.200.fq";
     let bed_path = "data/conformance/external_small/yeast_rna/junctions.bed";
-    if !Path::new(ref_path).exists() || !Path::new(qry_path).exists() || !Path::new(bed_path).exists()
+    if !Path::new(ref_path).exists()
+        || !Path::new(qry_path).exists()
+        || !Path::new(bed_path).exists()
     {
         return;
     }
@@ -373,7 +382,10 @@ fn test_dumped_index_preserves_jump_db_for_mapping() {
             qry_path.to_string(),
         ],
     );
-    assert_eq!(direct, loaded, "mapping from a dumped index should preserve jump-db behavior");
+    assert_eq!(
+        direct, loaded,
+        "mapping from a dumped index should preserve jump-db behavior"
+    );
 }
 
 #[test]
