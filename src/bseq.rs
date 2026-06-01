@@ -54,6 +54,11 @@ impl BseqFile {
 
     /// Read one FASTA/FASTQ record. Returns None at EOF.
     pub fn read_record(&mut self) -> io::Result<Option<BseqRecord>> {
+        self.read_record_with_qual(true)
+    }
+
+    /// Read one FASTA/FASTQ record, optionally discarding FASTQ qualities while parsing.
+    pub fn read_record_with_qual(&mut self, with_qual: bool) -> io::Result<Option<BseqRecord>> {
         if self.eof {
             return Ok(None);
         }
@@ -108,13 +113,18 @@ impl BseqFile {
         if has_qual {
             // Quality may be wrapped. kseq keeps reading quality lines until
             // the sequence length is met, then rejects length mismatch.
-            while qual.len() < seq.len() {
+            let mut qual_len = 0usize;
+            while qual_len < seq.len() {
                 let n = self.read_line()?;
                 if n == 0 {
                     self.eof = true;
                     break;
                 }
-                qual.extend_from_slice(trim_line_ending(&self.buf).as_bytes());
+                let line = trim_line_ending(&self.buf).as_bytes();
+                qual_len += line.len();
+                if with_qual {
+                    qual.extend_from_slice(line);
+                }
             }
 
             // Match C's kseq_read behavior: a FASTQ record with qual shorter
@@ -122,7 +132,7 @@ impl BseqFile {
             // kseq_read stops; mm_bseq_read drops the partial record and
             // emits a warning. Matching that behavior is required for output
             // parity with C on truncated FASTQs.
-            if qual.len() != seq.len() {
+            if qual_len != seq.len() {
                 eprintln!(
                     "[WARNING] failed to parse the FASTA/FASTQ record{}. Continue anyway.",
                     if name.is_empty() {
@@ -133,6 +143,9 @@ impl BseqFile {
                 );
                 self.eof = true;
                 return Ok(None);
+            }
+            if !with_qual {
+                qual.clear();
             }
         }
 
@@ -155,12 +168,9 @@ impl BseqFile {
         let mut records = Vec::new();
         let mut total_len: i64 = 0;
         loop {
-            match self.read_record()? {
+            match self.read_record_with_qual(with_qual)? {
                 None => break,
-                Some(mut rec) => {
-                    if !with_qual {
-                        rec.qual.clear();
-                    }
+                Some(rec) => {
                     total_len += rec.l_seq as i64;
                     records.push(rec);
                     if total_len >= chunk_size {

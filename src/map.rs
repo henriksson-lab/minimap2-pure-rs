@@ -938,6 +938,166 @@ pub fn format_paf_with_comment(
     format_paf_segment_with_comment(mi, opt, qname, qseq, comment, result, 0, 0)
 }
 
+/// Append PAF records to an existing buffer.
+///
+/// Records are appended with trailing newlines, matching the CLI output path.
+#[allow(clippy::too_many_arguments)]
+pub fn format_paf_segment_into(
+    out: &mut String,
+    mi: &MmIdx,
+    opt: &MapOpt,
+    qname: &str,
+    qseq: &[u8],
+    comment: Option<&str>,
+    result: &MapResult,
+    n_seg: i32,
+    seg_idx: i32,
+) {
+    let qlen = qseq.len() as i32;
+    if opt.flag.contains(MapFlags::OUT_JUNC) {
+        for r in &result.regs {
+            if r.id == r.parent && r.mapq >= 10 {
+                for line in format_junc(mi, qname, r) {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+            }
+        }
+        return;
+    }
+    if result.regs.is_empty() {
+        if opt.flag.contains(MapFlags::PAF_NO_HIT) {
+            paf::write_paf_into(
+                out,
+                mi,
+                qname,
+                qlen,
+                None,
+                opt.flag,
+                result.rep_len,
+                n_seg,
+                seg_idx,
+                comment,
+            );
+            out.push('\n');
+        }
+        return;
+    }
+
+    let needs_query_tag = opt
+        .flag
+        .intersects(MapFlags::OUT_MD | MapFlags::OUT_DS | MapFlags::OUT_CS);
+    let mut qseq_enc: Option<Vec<u8>> = None;
+    let mut qseq_rc: Option<Vec<u8>> = None;
+
+    for r in result.regs.iter() {
+        if opt.flag.contains(MapFlags::NO_PRINT_2ND) && r.id != r.parent {
+            continue;
+        }
+        paf::write_paf_into(
+            out,
+            mi,
+            qname,
+            qlen,
+            Some(r),
+            opt.flag,
+            result.rep_len,
+            n_seg,
+            seg_idx,
+            None,
+        );
+
+        if needs_query_tag && r.extra.is_some() {
+            let qstrand = opt.flag.contains(MapFlags::QSTRAND);
+            if qseq_enc.is_none() {
+                qseq_enc = Some(
+                    qseq.iter()
+                        .map(|&b| crate::seq::SEQ_NT4_TABLE[b as usize])
+                        .collect(),
+                );
+            }
+            let qseq_enc = qseq_enc.as_ref().unwrap();
+            let aligned_qseq = if qstrand || !r.rev {
+                qseq_enc.as_slice()
+            } else {
+                if qseq_rc.is_none() {
+                    qseq_rc = Some(
+                        qseq_enc
+                            .iter()
+                            .rev()
+                            .map(|&c| if c < 4 { 3 - c } else { 4 })
+                            .collect(),
+                    );
+                }
+                qseq_rc.as_ref().unwrap().as_slice()
+            };
+            let qs = if qstrand || !r.rev { r.qs } else { qlen - r.qe };
+            let qe = if qstrand || !r.rev { r.qe } else { qlen - r.qs };
+            if qs >= 0 && qe > qs && (qe as usize) <= aligned_qseq.len() {
+                let qsub = &aligned_qseq[qs as usize..qe as usize];
+                if opt.flag.contains(MapFlags::OUT_MD) {
+                    let md = if qstrand {
+                        crate::format::cs::gen_md_qstrand(mi, r, qsub)
+                    } else {
+                        crate::format::cs::gen_md(mi, r, qsub)
+                    };
+                    if let Some(md_str) = md {
+                        use std::fmt::Write;
+                        write!(out, "\tMD:Z:{}", md_str).unwrap();
+                    }
+                } else if opt.flag.contains(MapFlags::OUT_DS) {
+                    let ds = if qstrand {
+                        crate::format::cs::gen_ds_qstrand(
+                            mi,
+                            r,
+                            qsub,
+                            !opt.flag.contains(MapFlags::OUT_CS_LONG),
+                        )
+                    } else {
+                        crate::format::cs::gen_ds(
+                            mi,
+                            r,
+                            qsub,
+                            !opt.flag.contains(MapFlags::OUT_CS_LONG),
+                        )
+                    };
+                    if let Some(ds_str) = ds {
+                        use std::fmt::Write;
+                        write!(out, "\tds:Z:{}", ds_str).unwrap();
+                    }
+                } else if opt.flag.contains(MapFlags::OUT_CS) {
+                    let cs = if qstrand {
+                        crate::format::cs::gen_cs_qstrand(
+                            mi,
+                            r,
+                            qsub,
+                            !opt.flag.contains(MapFlags::OUT_CS_LONG),
+                        )
+                    } else {
+                        crate::format::cs::gen_cs(
+                            mi,
+                            r,
+                            qsub,
+                            !opt.flag.contains(MapFlags::OUT_CS_LONG),
+                        )
+                    };
+                    if let Some(cs_str) = cs {
+                        use std::fmt::Write;
+                        write!(out, "\tcs:Z:{}", cs_str).unwrap();
+                    }
+                }
+            }
+        }
+        if opt.flag.contains(MapFlags::COPY_COMMENT) {
+            if let Some(comment) = comment.filter(|c| !c.is_empty()) {
+                use std::fmt::Write;
+                write!(out, "\t{}", comment).unwrap();
+            }
+        }
+        out.push('\n');
+    }
+}
+
 /// Format PAF for one segment of a multi-segment fragment.
 ///
 /// # Parameters

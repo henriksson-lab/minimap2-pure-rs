@@ -8,8 +8,10 @@ use crate::options::{self, MapOpt};
 use crate::pe;
 use crate::seq;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
+use std::sync::mpsc;
 
 fn add_rg_tag(line: &mut String, rg_id: Option<&str>) {
     let Some(rg_id) = rg_id else {
@@ -39,12 +41,13 @@ fn read_two_file_pair_batch(
     fp1: &mut BseqFile,
     fp2: &mut BseqFile,
     chunk_size: i64,
+    with_qual: bool,
 ) -> io::Result<Vec<(BseqRecord, BseqRecord)>> {
     let mut pairs = Vec::new();
     let mut total_len = 0i64;
     loop {
-        let r1 = fp1.read_record()?;
-        let r2 = fp2.read_record()?;
+        let r1 = fp1.read_record_with_qual(with_qual)?;
+        let r2 = fp2.read_record_with_qual(with_qual)?;
         match (r1, r2) {
             (Some(rec1), Some(rec2)) => {
                 total_len += rec1.l_seq as i64 + rec2.l_seq as i64;
@@ -1560,7 +1563,7 @@ pub fn map_file_interleaved_pe_sam(
                         &rec1.name,
                         &rec2.name,
                         base_name,
-                        &[&seq1, &seq2],
+                        &[seq1.as_ref(), seq2.as_ref()],
                     );
                     let mut res1 = frag_results.remove(0);
                     let mut res2 = frag_results.remove(0);
@@ -1678,7 +1681,7 @@ pub fn map_file_interleaved_pe_sam_split(
                         &rid_shifts,
                         opt,
                         base_name,
-                        &[&seq1, &seq2],
+                        &[seq1.as_ref(), seq2.as_ref()],
                     );
                     let mut res1 = frag_results.remove(0);
                     let mut res2 = frag_results.remove(0);
@@ -1808,7 +1811,7 @@ fn map_file_pe_sam_records<W: Write>(
 
     loop {
         // Read pairs
-        let pairs = read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size)?;
+        let pairs = read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size, true)?;
         if pairs.is_empty() {
             break;
         }
@@ -1826,7 +1829,7 @@ fn map_file_pe_sam_records<W: Write>(
                         &rec1.name,
                         &rec2.name,
                         &rec1.name,
-                        &[&seq1, &seq2],
+                        &[seq1.as_ref(), seq2.as_ref()],
                     );
                     let mut res1 = frag_results.remove(0);
                     let mut res2 = frag_results.remove(0);
@@ -1909,7 +1912,7 @@ pub fn map_file_pe_sam_split(
         .unwrap();
 
     loop {
-        let pairs = read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size)?;
+        let pairs = read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size, true)?;
         if pairs.is_empty() {
             break;
         }
@@ -1926,7 +1929,7 @@ pub fn map_file_pe_sam_split(
                         &rid_shifts,
                         opt,
                         &rec1.name,
-                        &[&seq1, &seq2],
+                        &[seq1.as_ref(), seq2.as_ref()],
                     );
                     let mut res1 = frag_results.remove(0);
                     let mut res2 = frag_results.remove(0);
@@ -2396,6 +2399,13 @@ pub fn map_file_pe_paf(
     path2: &str,
     n_threads: usize,
 ) -> io::Result<()> {
+    // The C-style read/map/write pipeline is useful for experimentation, but
+    // local paired-Illumina benchmarks currently favor the lower-overhead
+    // ordered loop below.
+    if std::env::var_os("MM2RS_PIPELINED_PE_PAF").is_some() {
+        return map_file_pe_paf_pipelined(mi, opt, path1, path2, n_threads);
+    }
+
     let mut fp1 = BseqFile::open(path1)?;
     let mut fp2 = BseqFile::open(path2)?;
     let stdout = io::stdout();
@@ -2407,7 +2417,7 @@ pub fn map_file_pe_paf(
         .unwrap();
 
     loop {
-        let pairs = read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size)?;
+        let pairs = read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size, false)?;
         if pairs.is_empty() {
             break;
         }
@@ -2418,16 +2428,25 @@ pub fn map_file_pe_paf(
                 .map(|(rec1, rec2)| {
                     let (seq1, seq2, rev1, rev2) =
                         oriented_pair_sequences(opt, &rec1.seq, &rec2.seq);
-                    let mut frag_results = map_pair_queries(
+                    let frag_results = map_pair_queries(
                         mi,
                         opt,
                         &rec1.name,
                         &rec2.name,
                         &rec1.name,
-                        &[&seq1, &seq2],
+                        &[seq1.as_ref(), seq2.as_ref()],
                     );
-                    let mut res1 = frag_results.remove(0);
-                    let mut res2 = frag_results.remove(0);
+                    let mut results = frag_results.into_iter();
+                    let mut res1 = results.next().unwrap_or_else(|| map::MapResult {
+                        regs: Vec::new(),
+                        rep_len: 0,
+                        frag_gap: opt.max_gap,
+                    });
+                    let mut res2 = results.next().unwrap_or_else(|| map::MapResult {
+                        regs: Vec::new(),
+                        rep_len: 0,
+                        frag_gap: opt.max_gap,
+                    });
                     restore_pair_orientation(&mut res1, rec1.l_seq as i32, rev1);
                     restore_pair_orientation(&mut res2, rec2.l_seq as i32, rev2);
                     let name1 = format!("{}/1", rec1.name);
@@ -2459,8 +2478,147 @@ pub fn map_file_pe_paf(
             }
         }
     }
-    out.flush()?;
-    Ok(())
+    out.flush()
+}
+
+fn map_file_pe_paf_pipelined(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    path1: &str,
+    path2: &str,
+    n_threads: usize,
+) -> io::Result<()> {
+    type PairBatch = Vec<(BseqRecord, BseqRecord)>;
+    type BatchMsg = io::Result<Option<PairBatch>>;
+    type OutputMsg = io::Result<Option<Vec<String>>>;
+
+    let (batch_tx, batch_rx) = mpsc::sync_channel::<BatchMsg>(2);
+    let (out_tx, out_rx) = mpsc::sync_channel::<OutputMsg>(2);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(n_threads)
+        .build()
+        .unwrap();
+
+    std::thread::scope(|scope| -> io::Result<()> {
+        let reader = scope.spawn(move || -> io::Result<()> {
+            let mut fp1 = BseqFile::open(path1)?;
+            let mut fp2 = BseqFile::open(path2)?;
+            loop {
+                let pairs =
+                    read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size, false)?;
+                let done = pairs.is_empty();
+                if batch_tx.send(Ok(Some(pairs))).is_err() {
+                    return Ok(());
+                }
+                if done {
+                    return Ok(());
+                }
+            }
+        });
+
+        let writer = scope.spawn(move || -> io::Result<()> {
+            let stdout = io::stdout();
+            let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+            while let Ok(msg) = out_rx.recv() {
+                let Some(buffers) = msg? else {
+                    break;
+                };
+                for buffer in buffers {
+                    out.write_all(buffer.as_bytes())?;
+                }
+            }
+            out.flush()
+        });
+
+        let mut map_status = Ok(());
+        for msg in batch_rx {
+            let pairs = match msg {
+                Ok(Some(pairs)) if pairs.is_empty() => break,
+                Ok(Some(pairs)) => pairs,
+                Ok(None) => break,
+                Err(e) => {
+                    map_status = Err(e);
+                    break;
+                }
+            };
+            let buffers: Vec<String> = pool.install(|| {
+                pairs
+                    .par_iter()
+                    .map(|(rec1, rec2)| format_pair_paf(mi, opt, rec1, rec2))
+                    .collect()
+            });
+            if out_tx.send(Ok(Some(buffers))).is_err() {
+                break;
+            }
+        }
+        let _ = out_tx.send(Ok(None));
+
+        let reader_status = reader.join().map_err(|_| {
+            io::Error::new(io::ErrorKind::Other, "paired PAF reader thread panicked")
+        })?;
+        let writer_status = writer.join().map_err(|_| {
+            io::Error::new(io::ErrorKind::Other, "paired PAF writer thread panicked")
+        })?;
+        reader_status?;
+        map_status?;
+        writer_status
+    })
+}
+
+fn format_pair_paf(mi: &MmIdx, opt: &MapOpt, rec1: &BseqRecord, rec2: &BseqRecord) -> String {
+    let (seq1, seq2, rev1, rev2) = oriented_pair_sequences(opt, &rec1.seq, &rec2.seq);
+    let frag_results = map_pair_queries(
+        mi,
+        opt,
+        &rec1.name,
+        &rec2.name,
+        &rec1.name,
+        &[seq1.as_ref(), seq2.as_ref()],
+    );
+    let mut results = frag_results.into_iter();
+    let mut res1 = results.next().unwrap_or_else(|| map::MapResult {
+        regs: Vec::new(),
+        rep_len: 0,
+        frag_gap: opt.max_gap,
+    });
+    let mut res2 = results.next().unwrap_or_else(|| map::MapResult {
+        regs: Vec::new(),
+        rep_len: 0,
+        frag_gap: opt.max_gap,
+    });
+    restore_pair_orientation(&mut res1, rec1.l_seq as i32, rev1);
+    restore_pair_orientation(&mut res2, rec2.l_seq as i32, rev2);
+
+    let mut out = String::with_capacity(512);
+    let mut name1 = String::with_capacity(rec1.name.len() + 2);
+    name1.push_str(&rec1.name);
+    name1.push_str("/1");
+    map::format_paf_segment_into(
+        &mut out,
+        mi,
+        opt,
+        &name1,
+        &rec1.seq,
+        Some(&rec1.comment),
+        &res1,
+        0,
+        0,
+    );
+    let mut name2 = String::with_capacity(rec2.name.len() + 2);
+    name2.push_str(&rec2.name);
+    name2.push_str("/2");
+    map::format_paf_segment_into(
+        &mut out,
+        mi,
+        opt,
+        &name2,
+        &rec2.seq,
+        Some(&rec2.comment),
+        &res2,
+        0,
+        0,
+    );
+    out
 }
 
 /// Paired-end (R1, R2) PAF output against a split multi-part index.
@@ -2493,7 +2651,7 @@ pub fn map_file_pe_paf_split(
         .unwrap();
 
     loop {
-        let pairs = read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size)?;
+        let pairs = read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size, false)?;
         if pairs.is_empty() {
             break;
         }
@@ -2510,7 +2668,7 @@ pub fn map_file_pe_paf_split(
                         &rid_shifts,
                         opt,
                         &rec1.name,
-                        &[&seq1, &seq2],
+                        &[seq1.as_ref(), seq2.as_ref()],
                     );
                     let mut res1 = frag_results.remove(0);
                     let mut res2 = frag_results.remove(0);
@@ -2621,7 +2779,7 @@ pub fn map_file_interleaved_pe_paf_split(
                         &rid_shifts,
                         opt,
                         base_name,
-                        &[&seq1, &seq2],
+                        &[seq1.as_ref(), seq2.as_ref()],
                     );
                     let mut res1 = frag_results.remove(0);
                     let mut res2 = frag_results.remove(0);
@@ -2670,22 +2828,25 @@ pub fn map_file_interleaved_pe_paf_split(
     out.flush()
 }
 
-fn oriented_pair_sequences(
+fn oriented_pair_sequences<'a>(
     opt: &MapOpt,
-    seq1: &[u8],
-    seq2: &[u8],
-) -> (Vec<u8>, Vec<u8>, bool, bool) {
+    seq1: &'a [u8],
+    seq2: &'a [u8],
+) -> (Cow<'a, [u8]>, Cow<'a, [u8]>, bool, bool) {
     let rev1 = (opt.pe_ori >> 1) & 1 != 0;
     let rev2 = opt.pe_ori & 1 != 0;
-    let mut s1 = seq1.to_vec();
-    let mut s2 = seq2.to_vec();
-    if rev1 {
-        seq::revcomp_ascii(&mut s1);
-    }
-    if rev2 {
-        seq::revcomp_ascii(&mut s2);
-    }
+    let s1 = oriented_sequence(seq1, rev1);
+    let s2 = oriented_sequence(seq2, rev2);
     (s1, s2, rev1, rev2)
+}
+
+fn oriented_sequence(seq: &[u8], revcomp: bool) -> Cow<'_, [u8]> {
+    if !revcomp {
+        return Cow::Borrowed(seq);
+    }
+    let mut oriented = seq.to_vec();
+    seq::revcomp_ascii(&mut oriented);
+    Cow::Owned(oriented)
 }
 
 fn restore_pair_orientation(result: &mut map::MapResult, qlen: i32, was_revcomped: bool) {
@@ -2725,12 +2886,12 @@ mod tests {
 
         let mut fp1 = BseqFile::open(r1_file.path().to_str().unwrap()).unwrap();
         let mut fp2 = BseqFile::open(r2_file.path().to_str().unwrap()).unwrap();
-        let batch = read_two_file_pair_batch(&mut fp1, &mut fp2, 1_000).unwrap();
+        let batch = read_two_file_pair_batch(&mut fp1, &mut fp2, 1_000, true).unwrap();
 
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].0.name, "r1a");
         assert_eq!(batch[0].1.name, "r2a");
-        assert!(read_two_file_pair_batch(&mut fp1, &mut fp2, 1_000)
+        assert!(read_two_file_pair_batch(&mut fp1, &mut fp2, 1_000, true)
             .unwrap()
             .is_empty());
     }

@@ -95,6 +95,7 @@ fn write_tags(s: &mut String, r: &AlignReg) {
 /// * `n_seg` - number of segments for this query (paired-end / fragment mode)
 /// * `seg_idx` - segment index of this record (used to append `/1`, `/2`, ... in fragment mode)
 /// * `comment` - optional FASTA/FASTQ comment appended when `COPY_COMMENT` is set
+#[inline]
 pub fn write_paf(
     mi: &MmIdx,
     qname: &str,
@@ -118,7 +119,30 @@ pub fn write_paf(
         0
     };
     let mut s = String::with_capacity(256 + qname.len() + cigar_cap + comment_cap);
+    write_paf_into(
+        &mut s, mi, qname, qlen, r, flag, rep_len, n_seg, seg_idx, comment,
+    );
+    s
+}
 
+/// Append one PAF record to an existing string buffer.
+///
+/// This is the allocation-free equivalent of [`write_paf`] for hot output
+/// paths that can reuse a per-record or per-batch buffer.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub fn write_paf_into(
+    s: &mut String,
+    mi: &MmIdx,
+    qname: &str,
+    qlen: i32,
+    r: Option<&AlignReg>,
+    flag: MapFlags,
+    rep_len: i32,
+    n_seg: i32,
+    seg_idx: i32,
+    comment: Option<&str>,
+) {
     s.push_str(qname);
     if flag.contains(MapFlags::FRAG_MODE) && n_seg >= 2 && seg_idx >= 0 {
         write!(s, "/{}", seg_idx + 1).unwrap();
@@ -131,7 +155,7 @@ pub fn write_paf(
             if rep_len >= 0 {
                 write!(s, "\trl:i:{}", rep_len).unwrap();
             }
-            return s;
+            return;
         }
     };
 
@@ -161,7 +185,7 @@ pub fn write_paf(
     }
 
     write!(s, "\t{}\t{}\t{}", r.mlen, r.blen, r.mapq).unwrap();
-    write_tags(&mut s, r);
+    write_tags(s, r);
 
     if rep_len >= 0 {
         write!(s, "\trl:i:{}", rep_len).unwrap();
@@ -184,8 +208,6 @@ pub fn write_paf(
             write!(s, "\t{}", comment).unwrap();
         }
     }
-
-    s
 }
 
 /// Format a minimal PAF record for an unmapped read (12 columns, strand `*`).
