@@ -344,6 +344,29 @@ buffer reuse to minimize allocations, RMQ segment-tree update caching, and
 const-generic kernel specialization.
 See [OPTIMIZATION.md](OPTIMIZATION.md) for details.
 
+### Larger 20-thread HG002 benchmark matrix
+
+The table below is a broader local benchmark against vendored C minimap2
+(`2.31-r1302`) on hg38 with `-t 20`, run on 2026-06-01. Each case used
+PAF + CIGAR output (`-c`) and exact PAF byte comparison with `cmp`; all cases
+matched. Timings and peak RSS are single `/usr/bin/time -v` measurements with
+outputs written to disk. The hg38 reference was loaded from a prebuilt `.mmi`
+index.
+
+| Case | Input | Preset | Exact PAF parity | C wall | Rust wall | Rust / C | C peak RSS | Rust peak RSS |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| HiFi 10k | HG002 HiFi 10k reads | `map-hifi` | yes | 1:00.18 | 0:51.41 | 0.854x | 14.37 GiB | 12.87 GiB |
+| ONT 10k | HG002 ONT 10k reads | `lr:hq` | yes | 1:05.28 | 0:56.30 | 0.862x | 13.98 GiB | 13.46 GiB |
+| WGS 1M pairs | HG002 WGS 1M paired reads | `sr` | yes | 1:06.75 | 1:02.42 | 0.935x | 8.14 GiB | 8.31 GiB |
+| Hi-C 1M pairs | HG002 Hi-C 1M paired reads | `sr` | yes | 1:15.45 | 1:08.42 | 0.907x | 8.19 GiB | 8.28 GiB |
+| HiFi 20,370 | larger HG002 HiFi read set | `map-hifi` | yes | 0:57.80 | 0:49.43 | 0.855x | 14.78 GiB | 11.99 GiB |
+| Illumina chunk | larger HG002 paired Illumina chunk | `sr` | yes | 2:51.39 | 2:54.94 | 1.021x | 8.25 GiB | 8.35 GiB |
+
+In this run the Rust translation was faster on the long-read cases and the
+cached 1M-pair short-read/Hi-C cases. On the larger paired Illumina chunk it
+was slightly slower, while peak RSS was within about 0.1 GiB of C minimap2 for
+the short-read cases and lower for the long-read cases.
+
 ## License
 
 MIT
