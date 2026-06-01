@@ -310,33 +310,34 @@ SAM headers plus core fields.
 
 ### HiFi end-to-end benchmark vs C minimap2
 
-Comparison against vendored C minimap2 (`2.31-r1302`) using identical inputs,
-preset, and thread count. Query: `.tmp/zenodo19703025/HiFi-10000.fq` (371 MB,
-10,000 HG002 HiFi reads). Reference: hg38, with each tool loading its own
-prebuilt `.mmi` index. Run with `-x map-hifi -t 20` on the local development
+Comparison against vendored C minimap2 (`2.31-r1302`) using identical input,
+preset, thread count, and prebuilt hg38 `.mmi` index. Query:
+`.tmp/zenodo19703025/HG002.HiFi-10k.fa.gz` (10,000 HG002 HiFi reads).
+Run with `-x map-hifi -t 30` on the local development
 machine on 2026-06-01. Page cache was warm; reported numbers are single
-measured runs from `/usr/bin/time`, with output written to disk.
+measured runs from `/usr/bin/time -v`, with output written to disk.
 
 **PAF only (mapping, no alignment)**
 
-| | Wall | Peak RSS | Records |
-|---|-----:|---------:|--------:|
-| C minimap2 | 49.20 s | 8.42 GiB | 14,741 |
-| Rust       | 40.37 s | 9.45 GiB | 14,741 |
-| Rust / C   | 0.82x | 1.12x | — |
+| | Wall | CPU | Peak RSS | Records |
+|---|-----:|----:|---------:|--------:|
+| C minimap2 | 47.77 s | 1977% | 8.66 GiB | 14,741 |
+| Rust       | 42.99 s | 2112% | 9.68 GiB | 14,741 |
+| Rust / C   | 0.900x | 1.07x | 1.12x | — |
 
 **PAF + CIGAR (`-c`, full alignment)**
 
-| | Wall | Peak RSS | Records |
-|---|-----:|---------:|--------:|
-| C minimap2 | 60.29 s | 14.36 GiB | 12,918 |
-| Rust       | 50.46 s | 12.86 GiB | 12,918 |
-| Rust / C   | 0.84x | 0.90x | — |
+| | Wall | CPU | Peak RSS | Records |
+|---|-----:|----:|---------:|--------:|
+| C minimap2 | 1:01.15 | 2152% | 16.83 GiB | 12,918 |
+| Rust       | 50.71 s | 2374% | 14.87 GiB | 12,918 |
+| Rust / C   | 0.829x | 1.10x | 0.88x | — |
 
 Record counts and PAF file sizes are identical in both modes. These are
 single-run local measurements, so small wall-time differences should be treated
-as approximate; the current Rust build is about 16-18% faster on this benchmark,
-uses more memory for PAF-only output, and uses less memory when emitting CIGAR.
+as approximate; the current Rust build is about 10% faster for PAF-only output
+and about 17% faster when emitting CIGAR. Rust used more CPU in both modes,
+more memory for PAF-only output, and less memory when emitting CIGAR.
 
 Key factors: SSE4.1+AVX2 SIMD extension alignment, SSE2 low-level local
 alignment (`ksw_ll_i16`), bounds-check elimination in hot loops, thread-local
@@ -344,28 +345,28 @@ buffer reuse to minimize allocations, RMQ segment-tree update caching, and
 const-generic kernel specialization.
 See [OPTIMIZATION.md](OPTIMIZATION.md) for details.
 
-### Larger 20-thread HG002 benchmark matrix
+### Larger 30-thread HG002 benchmark matrix
 
 The table below is a broader local benchmark against vendored C minimap2
-(`2.31-r1302`) on hg38 with `-t 20`, run on 2026-06-01. Each case used
+(`2.31-r1302`) on hg38 with `-t 30`, run on 2026-06-01. Each case used
 PAF + CIGAR output (`-c`) and exact PAF byte comparison with `cmp`; all cases
 matched. Timings and peak RSS are single `/usr/bin/time -v` measurements with
-outputs written to disk. The hg38 reference was loaded from a prebuilt `.mmi`
-index.
+outputs written to disk. CPU is `/usr/bin/time -v`'s "Percent of CPU this job
+got". The hg38 reference was loaded from a prebuilt `.mmi` index.
 
-| Case | Input | Preset | Exact PAF parity | C wall | Rust wall | Rust / C | C peak RSS | Rust peak RSS |
-|---|---|---|---:|---:|---:|---:|---:|---:|
-| HiFi 10k | HG002 HiFi 10k reads | `map-hifi` | yes | 1:00.18 | 0:51.41 | 0.854x | 14.37 GiB | 12.87 GiB |
-| ONT 10k | HG002 ONT 10k reads | `lr:hq` | yes | 1:05.28 | 0:56.30 | 0.862x | 13.98 GiB | 13.46 GiB |
-| WGS 1M pairs | HG002 WGS 1M paired reads | `sr` | yes | 1:06.75 | 1:02.42 | 0.935x | 8.14 GiB | 8.31 GiB |
-| Hi-C 1M pairs | HG002 Hi-C 1M paired reads | `sr` | yes | 1:15.45 | 1:08.42 | 0.907x | 8.19 GiB | 8.28 GiB |
-| HiFi 20,370 | larger HG002 HiFi read set | `map-hifi` | yes | 0:57.80 | 0:49.43 | 0.855x | 14.78 GiB | 11.99 GiB |
-| Illumina chunk | larger HG002 paired Illumina chunk | `sr` | yes | 2:51.39 | 2:45.29 | 0.964x | 8.25 GiB | 8.29 GiB |
+| Case | Input | Preset | Exact PAF parity | C wall | Rust wall | Rust / C | C CPU | Rust CPU | C peak RSS | Rust peak RSS |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| HiFi 10k | HG002 HiFi 10k reads | `map-hifi` | yes | 1:01.15 | 50.71 s | 0.829x | 2152% | 2374% | 16.83 GiB | 14.87 GiB |
+| ONT 10k | HG002 ONT 10k reads | `lr:hq` | yes | 1:25.34 | 54.50 s | 0.639x | 1658% | 2218% | 16.51 GiB | 15.63 GiB |
+| WGS 1M pairs | HG002 WGS 1M paired reads | `sr` | yes | 1:24.26 | 56.37 s | 0.669x | 1843% | 2320% | 8.27 GiB | 8.39 GiB |
+| Hi-C 1M pairs | HG002 Hi-C 1M paired reads | `sr` | yes | 1:43.12 | 1:09.80 | 0.677x | 1824% | 2313% | 8.29 GiB | 8.33 GiB |
+| HiFi 20,370 | larger HG002 HiFi read set | `map-hifi` | yes | 58.38 s | 52.32 s | 0.896x | 2159% | 2224% | 17.18 GiB | 13.59 GiB |
+| Illumina chunk | larger HG002 paired Illumina chunk | `sr` | yes | 5:54.44 | 2:50.23 | 0.480x | 1617% | 2484% | 8.54 GiB | 8.44 GiB |
 
-In this run the Rust translation was faster on the long-read cases and the
-cached 1M-pair short-read/Hi-C cases. After heap seed-expansion tuning, it was
-also faster on the larger paired Illumina chunk, while peak RSS was within about
-0.1 GiB of C minimap2 for the short-read cases and lower for the long-read cases.
+In this run the Rust translation was faster in all six cases. Rust kept more
+CPU busy in every case, and the largest speedup was on the larger paired
+Illumina chunk. Peak RSS was close to C minimap2 for the short-read cases and
+lower for the long-read cases.
 
 ## License
 
