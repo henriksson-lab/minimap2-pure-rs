@@ -14,9 +14,9 @@ pub struct BseqRecord {
 /// FASTA/FASTQ file reader supporting plain text and gzip.
 pub struct BseqFile {
     reader: Box<dyn BufRead>,
-    buf: String,
+    line_buf: Vec<u8>,
     /// Stashed header line for FASTA multi-line reading.
-    stashed_header: Option<String>,
+    stashed_header: Option<Vec<u8>>,
     eof: bool,
 }
 
@@ -40,16 +40,16 @@ impl BseqFile {
 
         Ok(Self {
             reader: Box::new(reader),
-            buf: String::new(),
+            line_buf: Vec::with_capacity(1024),
             stashed_header,
             eof,
         })
     }
 
-    /// Read a line from the reader into self.buf.
+    /// Read a line from the reader into self.line_buf.
     fn read_line(&mut self) -> io::Result<usize> {
-        self.buf.clear();
-        self.reader.read_line(&mut self.buf)
+        self.line_buf.clear();
+        self.reader.read_until(b'\n', &mut self.line_buf)
     }
 
     /// Read one FASTA/FASTQ record. Returns None at EOF.
@@ -81,10 +81,10 @@ impl BseqFile {
         }
 
         // Parse header: strip leading > or @, split name from comment
-        let header_content = if header.starts_with('>') || header.starts_with('@') {
+        let header_content = if header.starts_with(b">") || header.starts_with(b"@") {
             &header[1..]
         } else {
-            &header
+            header.as_slice()
         };
         let (name, comment) = parse_header(header_content);
 
@@ -96,16 +96,16 @@ impl BseqFile {
                 self.eof = true;
                 break;
             }
-            let line = trim_line_ending(&self.buf);
-            if line.starts_with('>') || line.starts_with('@') {
-                self.stashed_header = Some(line.to_owned());
+            let line = trim_line_ending(&self.line_buf);
+            if line.starts_with(b">") || line.starts_with(b"@") {
+                self.stashed_header = Some(line.to_vec());
                 break;
             }
-            if line.starts_with('+') {
+            if line.starts_with(b"+") {
                 has_qual = true;
                 break;
             }
-            seq.extend_from_slice(line.as_bytes());
+            seq.extend_from_slice(line);
         }
         u_to_t(&mut seq);
 
@@ -120,7 +120,7 @@ impl BseqFile {
                     self.eof = true;
                     break;
                 }
-                let line = trim_line_ending(&self.buf).as_bytes();
+                let line = trim_line_ending(&self.line_buf);
                 qual_len += line.len();
                 if with_qual {
                     qual.extend_from_slice(line);
@@ -187,23 +187,23 @@ impl BseqFile {
     }
 }
 
-fn read_next_header<R: BufRead + ?Sized>(reader: &mut R) -> io::Result<Option<String>> {
-    let mut line = String::new();
+fn read_next_header<R: BufRead + ?Sized>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::with_capacity(1024);
     loop {
         line.clear();
-        let n = reader.read_line(&mut line)?;
+        let n = reader.read_until(b'\n', &mut line)?;
         if n == 0 {
             return Ok(None);
         }
-        if let Some(pos) = line.find(['>', '@']) {
-            return Ok(Some(trim_line_ending(&line[pos..]).to_string()));
+        if let Some(pos) = line.iter().position(|&b| b == b'>' || b == b'@') {
+            return Ok(Some(trim_line_ending(&line[pos..]).to_vec()));
         }
     }
 }
 
-fn trim_line_ending(s: &str) -> &str {
-    let s = s.strip_suffix('\n').unwrap_or(s);
-    s.strip_suffix('\r').unwrap_or(s)
+fn trim_line_ending(s: &[u8]) -> &[u8] {
+    let s = s.strip_suffix(b"\n").unwrap_or(s);
+    s.strip_suffix(b"\r").unwrap_or(s)
 }
 
 fn open_maybe_gzip<R: Read + 'static>(raw: R) -> io::Result<Box<dyn Read>> {
@@ -227,10 +227,13 @@ fn u_to_t(seq: &mut [u8]) {
     }
 }
 
-fn parse_header(s: &str) -> (String, String) {
-    match s.split_once(|c: char| c.is_whitespace()) {
-        Some((name, comment)) => (name.to_string(), comment.to_string()),
-        None => (s.to_string(), String::new()),
+fn parse_header(s: &[u8]) -> (String, String) {
+    match s.iter().position(|b| b.is_ascii_whitespace()) {
+        Some(pos) => (
+            String::from_utf8_lossy(&s[..pos]).into_owned(),
+            String::from_utf8_lossy(&s[pos + 1..]).into_owned(),
+        ),
+        None => (String::from_utf8_lossy(s).into_owned(), String::new()),
     }
 }
 

@@ -12,6 +12,7 @@ use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 fn add_rg_tag(line: &mut String, rg_id: Option<&str>) {
     let Some(rg_id) = rg_id else {
@@ -81,10 +82,7 @@ fn read_multi_file_fragment_batch(
         let mut n_read = 0usize;
         let mut row = Vec::with_capacity(fps.len());
         for fp in fps.iter_mut() {
-            if let Some(mut rec) = fp.read_record()? {
-                if !with_qual {
-                    rec.qual.clear();
-                }
+            if let Some(rec) = fp.read_record_with_qual(with_qual)? {
                 row.push(rec);
                 n_read += 1;
             }
@@ -629,7 +627,7 @@ fn read_fragment_batch(
     loop {
         let first = match pending.take() {
             Some(rec) => rec,
-            None => match fp.read_record()? {
+            None => match fp.read_record_with_qual(with_qual)? {
                 Some(rec) => rec,
                 None => break,
             },
@@ -647,7 +645,7 @@ fn read_fragment_batch(
                 }
                 completing_short_boundary = true;
             }
-            match fp.read_record()? {
+            match fp.read_record_with_qual(with_qual)? {
                 Some(next) if seq::qname_same(records[0].name.as_bytes(), next.name.as_bytes()) => {
                     records.push(next);
                 }
@@ -659,9 +657,6 @@ fn read_fragment_batch(
             }
         }
         for rec in &mut records {
-            if !with_qual {
-                rec.qual.clear();
-            }
             total_len += rec.l_seq as i64;
         }
         fragments.push(Fragment { records });
@@ -687,6 +682,12 @@ pub fn map_file_frag_paf(mi: &MmIdx, opt: &MapOpt, path: &str, n_threads: usize)
     let mut pending = None;
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    let phase_timing = std::env::var_os("MM2RS_PHASE_TIMING").is_some();
+    let mut read_time = Duration::ZERO;
+    let mut map_time = Duration::ZERO;
+    let mut write_time = Duration::ZERO;
+    let mut n_batches = 0usize;
+    let mut n_fragments = 0usize;
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(n_threads)
@@ -694,23 +695,52 @@ pub fn map_file_frag_paf(mi: &MmIdx, opt: &MapOpt, path: &str, n_threads: usize)
         .unwrap();
 
     loop {
+        let start = Instant::now();
         let batch = read_fragment_batch(&mut fp, &mut pending, opt.mini_batch_size, false)?;
+        if phase_timing {
+            read_time += start.elapsed();
+        }
         if batch.is_empty() {
             break;
         }
+        n_batches += 1;
+        n_fragments += batch.len();
+        let start = Instant::now();
         let results: Vec<_> = pool.install(|| {
             batch
                 .par_iter()
                 .map(|frag| format_fragment_paf(mi, opt, None, frag))
                 .collect()
         });
+        if phase_timing {
+            map_time += start.elapsed();
+        }
+        let start = Instant::now();
         for lines in &results {
             for line in lines {
                 writeln!(out, "{}", line)?;
             }
         }
+        if phase_timing {
+            write_time += start.elapsed();
+        }
     }
-    out.flush()
+    let start = Instant::now();
+    out.flush()?;
+    if phase_timing {
+        write_time += start.elapsed();
+        let total = read_time + map_time + write_time;
+        eprintln!(
+            "[M::mm2rs_phase] frag_paf batches={} fragments={} read={:.3}s map={:.3}s write={:.3}s total_measured={:.3}s",
+            n_batches,
+            n_fragments,
+            read_time.as_secs_f64(),
+            map_time.as_secs_f64(),
+            write_time.as_secs_f64(),
+            total.as_secs_f64()
+        );
+    }
+    Ok(())
 }
 
 pub fn map_files_frag_paf(
@@ -725,6 +755,12 @@ pub fn map_files_frag_paf(
         .collect::<io::Result<Vec<_>>>()?;
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    let phase_timing = std::env::var_os("MM2RS_PHASE_TIMING").is_some();
+    let mut read_time = Duration::ZERO;
+    let mut map_time = Duration::ZERO;
+    let mut write_time = Duration::ZERO;
+    let mut n_batches = 0usize;
+    let mut n_fragments = 0usize;
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(n_threads)
@@ -732,23 +768,52 @@ pub fn map_files_frag_paf(
         .unwrap();
 
     loop {
+        let start = Instant::now();
         let batch = read_multi_file_fragment_batch(&mut fps, opt.mini_batch_size, false)?;
+        if phase_timing {
+            read_time += start.elapsed();
+        }
         if batch.is_empty() {
             break;
         }
+        n_batches += 1;
+        n_fragments += batch.len();
+        let start = Instant::now();
         let results: Vec<_> = pool.install(|| {
             batch
                 .par_iter()
                 .map(|frag| format_fragment_paf(mi, opt, None, frag))
                 .collect()
         });
+        if phase_timing {
+            map_time += start.elapsed();
+        }
+        let start = Instant::now();
         for lines in &results {
             for line in lines {
                 writeln!(out, "{}", line)?;
             }
         }
+        if phase_timing {
+            write_time += start.elapsed();
+        }
     }
-    out.flush()
+    let start = Instant::now();
+    out.flush()?;
+    if phase_timing {
+        write_time += start.elapsed();
+        let total = read_time + map_time + write_time;
+        eprintln!(
+            "[M::mm2rs_phase] multi_file_frag_paf batches={} fragments={} read={:.3}s map={:.3}s write={:.3}s total_measured={:.3}s",
+            n_batches,
+            n_fragments,
+            read_time.as_secs_f64(),
+            map_time.as_secs_f64(),
+            write_time.as_secs_f64(),
+            total.as_secs_f64()
+        );
+    }
+    Ok(())
 }
 
 /// Map a fragment-grouped FASTA/FASTQ file against a split multi-part index and write PAF.
@@ -2410,6 +2475,12 @@ pub fn map_file_pe_paf(
     let mut fp2 = BseqFile::open(path2)?;
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    let phase_timing = std::env::var_os("MM2RS_PHASE_TIMING").is_some();
+    let mut read_time = Duration::ZERO;
+    let mut map_time = Duration::ZERO;
+    let mut write_time = Duration::ZERO;
+    let mut n_batches = 0usize;
+    let mut n_pairs = 0usize;
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(n_threads)
@@ -2417,11 +2488,18 @@ pub fn map_file_pe_paf(
         .unwrap();
 
     loop {
+        let start = Instant::now();
         let pairs = read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size, false)?;
+        if phase_timing {
+            read_time += start.elapsed();
+        }
         if pairs.is_empty() {
             break;
         }
+        n_batches += 1;
+        n_pairs += pairs.len();
 
+        let start = Instant::now();
         let results: Vec<_> = pool.install(|| {
             pairs
                 .par_iter()
@@ -2471,14 +2549,36 @@ pub fn map_file_pe_paf(
                 })
                 .collect()
         });
+        if phase_timing {
+            map_time += start.elapsed();
+        }
 
+        let start = Instant::now();
         for lines in &results {
             for line in lines {
                 writeln!(out, "{}", line)?;
             }
         }
+        if phase_timing {
+            write_time += start.elapsed();
+        }
     }
-    out.flush()
+    let start = Instant::now();
+    out.flush()?;
+    if phase_timing {
+        write_time += start.elapsed();
+        let total = read_time + map_time + write_time;
+        eprintln!(
+            "[M::mm2rs_phase] paired_paf batches={} pairs={} read={:.3}s map={:.3}s write={:.3}s total_measured={:.3}s",
+            n_batches,
+            n_pairs,
+            read_time.as_secs_f64(),
+            map_time.as_secs_f64(),
+            write_time.as_secs_f64(),
+            total.as_secs_f64()
+        );
+    }
+    Ok(())
 }
 
 fn map_file_pe_paf_pipelined(
