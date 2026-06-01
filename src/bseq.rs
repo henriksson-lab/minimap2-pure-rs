@@ -91,9 +91,9 @@ impl BseqFile {
                 self.eof = true;
                 break;
             }
-            let line = trim_line_ending(&self.buf).to_string();
+            let line = trim_line_ending(&self.buf);
             if line.starts_with('>') || line.starts_with('@') {
-                self.stashed_header = Some(line);
+                self.stashed_header = Some(line.to_owned());
                 break;
             }
             if line.starts_with('+') {

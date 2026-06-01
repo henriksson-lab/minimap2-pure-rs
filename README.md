@@ -5,7 +5,7 @@ A pure Rust reimplementation of [minimap2](https://github.com/lh3/minimap2) v2.3
 Anyone interested in a pure-Rust aligner should have a look at [rammap](https://www.biorxiv.org/content/10.64898/2026.05.26.726289v1) / [github](https://github.com/jwanglab/rammap). The ambition
 of rammap goes beyond this crate, which merely aims to be a faithful translation of minimap2.
 
-* 2026-05-31: New audit, some mistranslations fixed. The translation now tracks version 2.31. Current local hg38/HiFi benchmark numbers are in the performance section; this build is slightly slower than C minimap2 on that run.
+* 2026-06-01: Perf-guided RMQ chaining optimization. The translation now tracks version 2.31. Current local hg38/HiFi benchmark numbers are in the performance section; this build is faster than C minimap2 on that run.
 * 2026-05-15: This code is now ready to be tested on real data, but stay vigilant to possible bugs. About 10-20% faster than original code on a large genome, possibly faster on smaller genomes.
 
 
@@ -313,34 +313,35 @@ SAM headers plus core fields.
 Comparison against vendored C minimap2 (`2.31-r1302`) using identical inputs,
 preset, and thread count. Query: `.tmp/zenodo19703025/HiFi-10000.fq` (371 MB,
 10,000 HG002 HiFi reads). Reference: hg38, with each tool loading its own
-prebuilt `.mmi` index. Run with `-x map-hifi -t 8` on the local development
-machine on 2026-05-31. Page cache was warm; reported numbers are single
+prebuilt `.mmi` index. Run with `-x map-hifi -t 20` on the local development
+machine on 2026-06-01. Page cache was warm; reported numbers are single
 measured runs from `/usr/bin/time`, with output written to disk.
 
 **PAF only (mapping, no alignment)**
 
 | | Wall | Peak RSS | Records |
 |---|-----:|---------:|--------:|
-| C minimap2 | 83.85 s | 8.13 GiB | 14,741 |
-| Rust       | 88.88 s | 8.83 GiB | 14,741 |
-| Rust / C   | 1.06x | 1.09x | — |
+| C minimap2 | 49.20 s | 8.42 GiB | 14,741 |
+| Rust       | 40.37 s | 9.45 GiB | 14,741 |
+| Rust / C   | 0.82x | 1.12x | — |
 
 **PAF + CIGAR (`-c`, full alignment)**
 
 | | Wall | Peak RSS | Records |
 |---|-----:|---------:|--------:|
-| C minimap2 | 108.72 s | 10.96 GiB | 12,918 |
-| Rust       | 116.81 s | 10.18 GiB | 12,918 |
-| Rust / C   | 1.07x | 0.93x | — |
+| C minimap2 | 60.29 s | 14.36 GiB | 12,918 |
+| Rust       | 50.46 s | 12.86 GiB | 12,918 |
+| Rust / C   | 0.84x | 0.90x | — |
 
 Record counts and PAF file sizes are identical in both modes. These are
 single-run local measurements, so small wall-time differences should be treated
-as approximate; the current Rust build is about 6-7% slower on this benchmark,
+as approximate; the current Rust build is about 16-18% faster on this benchmark,
 uses more memory for PAF-only output, and uses less memory when emitting CIGAR.
 
 Key factors: SSE4.1+AVX2 SIMD extension alignment, SSE2 low-level local
 alignment (`ksw_ll_i16`), bounds-check elimination in hot loops, thread-local
-buffer reuse to minimize allocations, and const-generic kernel specialization.
+buffer reuse to minimize allocations, RMQ segment-tree update caching, and
+const-generic kernel specialization.
 See [OPTIMIZATION.md](OPTIMIZATION.md) for details.
 
 ## License

@@ -18,6 +18,7 @@ struct RmqElem {
 /// range-min query semantics without scanning all active anchors in the range.
 struct RmqTree {
     keys: Vec<(i32, i64)>,
+    pos_by_index: Vec<usize>,
     seg: Vec<Option<RmqElem>>,
     tree: BTreeMap<(i32, i64), f64>,
 }
@@ -28,8 +29,17 @@ impl RmqTree {
         keys.sort_unstable();
         keys.dedup();
         let n = keys.len().next_power_of_two().max(1);
+        let mut pos_by_index = vec![usize::MAX; keys.len()];
+        for (pos, &(_, i)) in keys.iter().enumerate() {
+            let i = i as usize;
+            if i >= pos_by_index.len() {
+                pos_by_index.resize(i + 1, usize::MAX);
+            }
+            pos_by_index[i] = pos;
+        }
         Self {
             keys,
+            pos_by_index,
             seg: vec![None; n * 2],
             tree: BTreeMap::new(),
         }
@@ -53,29 +63,36 @@ impl RmqTree {
         }
     }
 
-    fn set_leaf(&mut self, key: (i32, i64), elem: Option<RmqElem>) {
-        let Ok(pos) = self.keys.binary_search(&key) else {
+    fn set_leaf(&mut self, i: i64, elem: Option<RmqElem>) {
+        let Some(&pos) = self.pos_by_index.get(i as usize) else {
             return;
         };
+        if pos == usize::MAX {
+            return;
+        }
         let base = self.seg.len() / 2;
         let mut idx = base + pos;
         self.seg[idx] = elem;
         while idx > 1 {
             idx >>= 1;
-            self.seg[idx] = Self::better(self.seg[idx << 1], self.seg[idx << 1 | 1]);
+            let best = Self::better(self.seg[idx << 1], self.seg[idx << 1 | 1]);
+            if self.seg[idx] == best {
+                break;
+            }
+            self.seg[idx] = best;
         }
     }
 
     fn insert(&mut self, y: i32, i: i64, pri: f64) {
         let key = (y, i);
         self.tree.insert(key, pri);
-        self.set_leaf(key, Some(RmqElem { y, i, pri }));
+        self.set_leaf(i, Some(RmqElem { y, i, pri }));
     }
 
     fn remove(&mut self, y: i32, i: i64) {
         let key = (y, i);
         self.tree.remove(&key);
-        self.set_leaf(key, None);
+        self.set_leaf(i, None);
     }
 
     fn len(&self) -> usize {

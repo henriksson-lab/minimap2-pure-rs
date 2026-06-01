@@ -65,13 +65,14 @@ fn expand_seed_anchors(
     mi: &MmIdx,
     opt: &MapOpt,
     seeds: &[seed::Seed],
+    n_anchors: i64,
     qname: Option<&str>,
     qlen: i32,
 ) -> Vec<Mm128> {
     if opt.flag.contains(MapFlags::HEAP_SORT) {
         seed::expand_seeds_to_anchors_heap(mi, seeds, qname, qlen, opt.flag)
     } else {
-        seed::expand_seeds_to_anchors(mi, seeds, qname, qlen, opt.flag)
+        seed::expand_seeds_to_anchors(mi, seeds, n_anchors, qname, qlen, opt.flag)
     }
 }
 
@@ -146,13 +147,27 @@ pub fn map_query(mi: &MmIdx, opt: &MapOpt, qname: &str, qseq: &[u8]) -> MapResul
     let mut rep_len = seed_result.rep_len;
 
     // Step 4: Expand seeds to anchors and sort
-    let mut anchors = expand_seed_anchors(mi, opt, &seed_result.seeds, Some(qname), qlen);
+    let mut anchors = expand_seed_anchors(
+        mi,
+        opt,
+        &seed_result.seeds,
+        seed_result.n_a,
+        Some(qname),
+        qlen,
+    );
     if anchors.is_empty() {
         if should_rechain_repetitive_short_read(opt, rep_len) {
             seed_result =
                 seed::collect_matches(mi, &mv, qlen, opt.max_occ, opt.max_max_occ, opt.occ_dist);
             rep_len = seed_result.rep_len;
-            anchors = expand_seed_anchors(mi, opt, &seed_result.seeds, Some(qname), qlen);
+            anchors = expand_seed_anchors(
+                mi,
+                opt,
+                &seed_result.seeds,
+                seed_result.n_a,
+                Some(qname),
+                qlen,
+            );
         }
         if anchors.is_empty() {
             return MapResult {
@@ -222,7 +237,14 @@ pub fn map_query(mi: &MmIdx, opt: &MapOpt, qname: &str, qseq: &[u8]) -> MapResul
         seed_result =
             seed::collect_matches(mi, &mv, qlen, opt.max_occ, opt.max_max_occ, opt.occ_dist);
         rep_len = seed_result.rep_len;
-        anchors = expand_seed_anchors(mi, opt, &seed_result.seeds, Some(qname), qlen);
+        anchors = expand_seed_anchors(
+            mi,
+            opt,
+            &seed_result.seeds,
+            seed_result.n_a,
+            Some(qname),
+            qlen,
+        );
         if !anchors.is_empty() {
             sort_seed_anchors(opt, &mut anchors);
             chain_result = chain::dp::lchain_dp(
@@ -633,7 +655,14 @@ fn chain_fragment(
         opt.occ_dist,
     );
     let mut rep_len = seed_result.rep_len;
-    let mut anchors = expand_seed_anchors(mi, opt, &seed_result.seeds, Some(qname), qlen_sum);
+    let mut anchors = expand_seed_anchors(
+        mi,
+        opt,
+        &seed_result.seeds,
+        seed_result.n_a,
+        Some(qname),
+        qlen_sum,
+    );
     if anchors.is_empty() {
         if should_rechain_repetitive_short_read(opt, rep_len) {
             seed_result = seed::collect_matches(
@@ -645,7 +674,14 @@ fn chain_fragment(
                 opt.occ_dist,
             );
             rep_len = seed_result.rep_len;
-            anchors = expand_seed_anchors(mi, opt, &seed_result.seeds, Some(qname), qlen_sum);
+            anchors = expand_seed_anchors(
+                mi,
+                opt,
+                &seed_result.seeds,
+                seed_result.n_a,
+                Some(qname),
+                qlen_sum,
+            );
         }
         if anchors.is_empty() {
             return None;
@@ -697,7 +733,14 @@ fn chain_fragment(
             opt.occ_dist,
         );
         rep_len = seed_result.rep_len;
-        anchors = expand_seed_anchors(mi, opt, &seed_result.seeds, Some(qname), qlen_sum);
+        anchors = expand_seed_anchors(
+            mi,
+            opt,
+            &seed_result.seeds,
+            seed_result.n_a,
+            Some(qname),
+            qlen_sum,
+        );
         if anchors.is_empty() {
             return None;
         }
@@ -1509,8 +1552,14 @@ mod tests {
             opt.max_max_occ,
             opt.occ_dist,
         );
-        let mut anchors =
-            expand_seed_anchors(&mi, &opt, &seed_result.seeds, Some("pair"), qlen_sum);
+        let mut anchors = expand_seed_anchors(
+            &mi,
+            &opt,
+            &seed_result.seeds,
+            seed_result.n_a,
+            Some("pair"),
+            qlen_sum,
+        );
         sort_seed_anchors(&opt, &mut anchors);
         let chn_pen_gap = (opt.chain_gap_scale as f64 * 0.01 * mi.k as f64) as f32;
         let chn_pen_skip = (opt.chain_skip_scale as f64 * 0.01 * mi.k as f64) as f32;

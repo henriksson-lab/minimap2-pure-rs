@@ -415,11 +415,12 @@ fn skip_seed(
 pub fn expand_seeds_to_anchors(
     mi: &MmIdx,
     seeds: &[Seed],
+    n_anchors: i64,
     qname: Option<&str>,
     qlen: i32,
     flag: crate::flags::MapFlags,
 ) -> Vec<Mm128> {
-    let mut anchors = Vec::with_capacity(seeds.len());
+    let mut anchors = Vec::with_capacity(n_anchors.max(0) as usize);
     for seed in seeds {
         if seed.flt {
             continue;
@@ -814,6 +815,7 @@ mod tests {
         let anchors = expand_seeds_to_anchors(
             &mi,
             &result.seeds,
+            result.n_a,
             None,
             54,
             crate::flags::MapFlags::empty(),
@@ -843,7 +845,7 @@ mod tests {
         };
 
         let anchors =
-            expand_seeds_to_anchors(&mi, &[seed], None, 100, crate::flags::MapFlags::QSTRAND);
+            expand_seeds_to_anchors(&mi, &[seed], 1, None, 100, crate::flags::MapFlags::QSTRAND);
 
         assert_eq!(anchors.len(), 1);
         assert_ne!(anchors[0].x >> 63, 0);
