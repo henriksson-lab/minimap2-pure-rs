@@ -1,6 +1,7 @@
 use crate::index::MmIdx;
 use crate::sort::radix_sort_mm128;
 use crate::types::Mm128;
+use std::mem::MaybeUninit;
 
 /// Seed match from index lookup.
 #[derive(Clone, Debug)]
@@ -399,6 +400,23 @@ fn skip_seed(
     (false, is_self)
 }
 
+#[inline]
+fn skip_seed_with_diag_check(
+    mi: &MmIdx,
+    flag: crate::flags::MapFlags,
+    qname: Option<&str>,
+    check_diag: bool,
+    qlen: i32,
+    r: u64,
+    q_pos_raw: u32,
+) -> (bool, bool) {
+    if check_diag {
+        skip_seed(mi, flag, qname, qlen, r, q_pos_raw)
+    } else {
+        (false, false)
+    }
+}
+
 /// Expand seeds into anchor array (`Mm128`) for chaining.
 ///
 /// Matches `collect_seed_hits()` from map.c. Output encoding:
@@ -531,6 +549,9 @@ pub fn expand_seeds_to_anchors_heap(
             SeedPositions::Multi { count, .. } => *count,
         })
         .sum();
+    if n_a == 0 {
+        return Vec::new();
+    }
     let mut positions: Vec<&[u64]> = Vec::with_capacity(seeds.len());
     for seed in seeds {
         let pos: &[u64] = match &seed.positions {
@@ -552,25 +573,38 @@ pub fn expand_seeds_to_anchors_heap(
     }
     heap_make_by_x(&mut heap);
 
-    let mut a = vec![Mm128::default(); n_a];
+    let mut a: Vec<MaybeUninit<Mm128>> = Vec::with_capacity(n_a);
+    // SAFETY: Mm128 is Copy and has no drop glue. Slots are initialized below
+    // before they are read or exposed as a Vec<Mm128>.
+    unsafe {
+        a.set_len(n_a);
+    }
     let mut n_for = 0usize;
     let mut n_rev = 0usize;
+    let rev_only = flag.contains(crate::flags::MapFlags::REV_ONLY);
+    let for_only = flag.contains(crate::flags::MapFlags::FOR_ONLY);
+    let check_diag = qname.is_some()
+        && flag.intersects(crate::flags::MapFlags::NO_DIAG | crate::flags::MapFlags::NO_DUAL);
 
     while !heap.is_empty() {
-        let r = heap[0].x;
-        let seed_idx = (heap[0].y >> 32) as usize;
-        let pos_idx = heap[0].y as u32 as usize;
-        let q = &seeds[seed_idx];
+        let root = heap[0];
+        let r = root.x;
+        let seed_idx = (root.y >> 32) as usize;
+        let pos_idx = root.y as u32 as usize;
+        debug_assert!(seed_idx < seeds.len());
+        debug_assert!(seed_idx < positions.len());
+        // SAFETY: heap entries are created only from positions.enumerate(), so
+        // seed_idx is in-bounds for both positions and seeds.
+        let q = unsafe { seeds.get_unchecked(seed_idx) };
+        let pos = unsafe { positions.get_unchecked(seed_idx) };
         let q_pos_raw = q.q_pos;
         let q_strand = q_pos_raw & 1;
         let r_strand = (r as u32) & 1;
         let is_forward = r_strand == q_strand;
-        let (skip, is_self) = skip_seed(mi, flag, qname, qlen, r, q_pos_raw);
+        let (skip, is_self) =
+            skip_seed_with_diag_check(mi, flag, qname, check_diag, qlen, r, q_pos_raw);
 
-        if !skip
-            && !(is_forward && flag.contains(crate::flags::MapFlags::REV_ONLY))
-            && !(!is_forward && flag.contains(crate::flags::MapFlags::FOR_ONLY))
-        {
+        if !skip && !(is_forward && rev_only) && !(!is_forward && for_only) {
             let rpos = (r as u32) >> 1;
             let rid_bits = r & 0xffffffff00000000u64;
             let q_span = q.q_span;
@@ -596,18 +630,19 @@ pub fn expand_seeds_to_anchors_heap(
                 anchor.y |= crate::flags::SEED_SELF;
             }
             if is_forward {
-                a[n_for] = anchor;
+                a[n_for].write(anchor);
                 n_for += 1;
             } else {
                 n_rev += 1;
-                a[n_a - n_rev] = anchor;
+                a[n_a - n_rev].write(anchor);
             }
         }
 
         let next = pos_idx + 1;
-        if next < positions[seed_idx].len() {
-            heap[0].y += 1;
-            heap[0].x = positions[seed_idx][next];
+        if next < pos.len() {
+            debug_assert!(next < pos.len());
+            // SAFETY: checked by the branch above.
+            heap[0] = Mm128::new(unsafe { *pos.get_unchecked(next) }, root.y + 1);
         } else {
             let last = heap.pop().unwrap();
             if !heap.is_empty() {
@@ -620,36 +655,56 @@ pub fn expand_seeds_to_anchors_heap(
     }
 
     let rev_start = n_a - n_rev;
-    a[rev_start..].reverse();
-    if rev_start > n_for && n_rev > 0 {
-        a.copy_within(rev_start..rev_start + n_rev, n_for);
+    if n_rev > 1 {
+        for k in 0..n_rev / 2 {
+            a.swap(rev_start + k, n_a - 1 - k);
+        }
     }
-    a.truncate(n_for + n_rev);
-    a
+    if rev_start > n_for && n_rev > 0 {
+        // SAFETY: the reverse-anchor range is initialized and does not overlap
+        // the forward range. copy handles potential overlap if the gap is empty.
+        unsafe {
+            std::ptr::copy(a.as_ptr().add(rev_start), a.as_mut_ptr().add(n_for), n_rev);
+        }
+    }
+    let len = n_for + n_rev;
+    let cap = a.capacity();
+    let ptr = a.as_mut_ptr() as *mut Mm128;
+    std::mem::forget(a);
+    // SAFETY: indices 0..len are initialized above. Mm128 and
+    // MaybeUninit<Mm128> have the same layout, and the allocation came from Vec.
+    unsafe { Vec::from_raw_parts(ptr, len, cap) }
 }
 
+#[inline(always)]
 fn heap_less_by_x(a: &Mm128, b: &Mm128) -> bool {
     a.x > b.x
 }
 
+#[inline(always)]
 fn heap_down_by_x(heap: &mut [Mm128], mut i: usize) {
     let n = heap.len();
-    let mut k = i;
-    let tmp = heap[i];
-    while {
-        k = (k << 1) + 1;
-        k < n
-    } {
-        if k != n - 1 && heap_less_by_x(&heap[k], &heap[k + 1]) {
-            k += 1;
+    debug_assert!(i < n);
+    let ptr = heap.as_mut_ptr();
+    // SAFETY: `i` starts in-bounds. Each child index is checked against `n`
+    // before dereference, and assignments only move initialized Copy values
+    // inside the same heap slice.
+    unsafe {
+        let tmp = *ptr.add(i);
+        let mut k = (i << 1) + 1;
+        while k < n {
+            if k + 1 < n && heap_less_by_x(&*ptr.add(k), &*ptr.add(k + 1)) {
+                k += 1;
+            }
+            if heap_less_by_x(&*ptr.add(k), &tmp) {
+                break;
+            }
+            *ptr.add(i) = *ptr.add(k);
+            i = k;
+            k = (i << 1) + 1;
         }
-        if heap_less_by_x(&heap[k], &tmp) {
-            break;
-        }
-        heap[i] = heap[k];
-        i = k;
+        *ptr.add(i) = tmp;
     }
-    heap[i] = tmp;
 }
 
 fn heap_make_by_x(heap: &mut [Mm128]) {
