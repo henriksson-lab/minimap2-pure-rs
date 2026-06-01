@@ -14,6 +14,8 @@ use std::io::{self, BufWriter, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+const PAF_CHUNK_FRAGMENTS: usize = 64;
+
 fn add_rg_tag(line: &mut String, rg_id: Option<&str>) {
     let Some(rg_id) = rg_id else {
         return;
@@ -2502,9 +2504,9 @@ pub fn map_file_pe_paf(
         let start = Instant::now();
         let buffers: Vec<String> = pool.install(|| {
             pairs
-                .par_chunks(64)
+                .par_chunks(PAF_CHUNK_FRAGMENTS)
                 .map(|chunk| {
-                    let mut buffer = String::with_capacity(chunk.len() * 512);
+                    let mut buffer = String::with_capacity(chunk.len() * 1024);
                     for (rec1, rec2) in chunk {
                         append_pair_paf_into(&mut buffer, mi, opt, rec1, rec2);
                     }
@@ -2604,8 +2606,14 @@ fn map_file_pe_paf_pipelined(
             };
             let buffers: Vec<String> = pool.install(|| {
                 pairs
-                    .par_iter()
-                    .map(|(rec1, rec2)| format_pair_paf(mi, opt, rec1, rec2))
+                    .par_chunks(PAF_CHUNK_FRAGMENTS)
+                    .map(|chunk| {
+                        let mut buffer = String::with_capacity(chunk.len() * 1024);
+                        for (rec1, rec2) in chunk {
+                            append_pair_paf_into(&mut buffer, mi, opt, rec1, rec2);
+                        }
+                        buffer
+                    })
                     .collect()
             });
             if out_tx.send(Ok(Some(buffers))).is_err() {
@@ -2624,12 +2632,6 @@ fn map_file_pe_paf_pipelined(
         map_status?;
         writer_status
     })
-}
-
-fn format_pair_paf(mi: &MmIdx, opt: &MapOpt, rec1: &BseqRecord, rec2: &BseqRecord) -> String {
-    let mut out = String::with_capacity(512);
-    append_pair_paf_into(&mut out, mi, opt, rec1, rec2);
-    out
 }
 
 fn append_pair_paf_into(
@@ -2662,28 +2664,24 @@ fn append_pair_paf_into(
     restore_pair_orientation(&mut res1, rec1.l_seq as i32, rev1);
     restore_pair_orientation(&mut res2, rec2.l_seq as i32, rev2);
 
-    let mut name1 = String::with_capacity(rec1.name.len() + 2);
-    name1.push_str(&rec1.name);
-    name1.push_str("/1");
-    map::format_paf_segment_into(
+    map::format_paf_segment_into_with_qname_suffix(
         out,
         mi,
         opt,
-        &name1,
+        &rec1.name,
+        "/1",
         &rec1.seq,
         Some(&rec1.comment),
         &res1,
         0,
         0,
     );
-    let mut name2 = String::with_capacity(rec2.name.len() + 2);
-    name2.push_str(&rec2.name);
-    name2.push_str("/2");
-    map::format_paf_segment_into(
+    map::format_paf_segment_into_with_qname_suffix(
         out,
         mi,
         opt,
-        &name2,
+        &rec2.name,
+        "/2",
         &rec2.seq,
         Some(&rec2.comment),
         &res2,

@@ -143,7 +143,29 @@ pub fn write_paf_into(
     seg_idx: i32,
     comment: Option<&str>,
 ) {
+    write_paf_into_with_qname_suffix(
+        s, mi, qname, "", qlen, r, flag, rep_len, n_seg, seg_idx, comment,
+    );
+}
+
+/// Append one PAF record while writing an extra suffix after the query name.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub fn write_paf_into_with_qname_suffix(
+    s: &mut String,
+    mi: &MmIdx,
+    qname: &str,
+    qname_suffix: &str,
+    qlen: i32,
+    r: Option<&AlignReg>,
+    flag: MapFlags,
+    rep_len: i32,
+    n_seg: i32,
+    seg_idx: i32,
+    comment: Option<&str>,
+) {
     s.push_str(qname);
+    s.push_str(qname_suffix);
     if flag.contains(MapFlags::FRAG_MODE) && n_seg >= 2 && seg_idx >= 0 {
         write!(s, "/{}", seg_idx + 1).unwrap();
     }

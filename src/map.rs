@@ -953,8 +953,36 @@ pub fn format_paf_segment_into(
     n_seg: i32,
     seg_idx: i32,
 ) {
+    format_paf_segment_into_with_qname_suffix(
+        out, mi, opt, qname, "", qseq, comment, result, n_seg, seg_idx,
+    );
+}
+
+/// Append PAF records with a suffix written after the query name.
+///
+/// This keeps paired-end `/1` and `/2` output on the hot path allocation-free.
+#[allow(clippy::too_many_arguments)]
+pub fn format_paf_segment_into_with_qname_suffix(
+    out: &mut String,
+    mi: &MmIdx,
+    opt: &MapOpt,
+    qname: &str,
+    qname_suffix: &str,
+    qseq: &[u8],
+    comment: Option<&str>,
+    result: &MapResult,
+    n_seg: i32,
+    seg_idx: i32,
+) {
     let qlen = qseq.len() as i32;
     if opt.flag.contains(MapFlags::OUT_JUNC) {
+        let suffixed_qname;
+        let qname = if qname_suffix.is_empty() {
+            qname
+        } else {
+            suffixed_qname = format!("{}{}", qname, qname_suffix);
+            &suffixed_qname
+        };
         for r in &result.regs {
             if r.id == r.parent && r.mapq >= 10 {
                 for line in format_junc(mi, qname, r) {
@@ -967,10 +995,11 @@ pub fn format_paf_segment_into(
     }
     if result.regs.is_empty() {
         if opt.flag.contains(MapFlags::PAF_NO_HIT) {
-            paf::write_paf_into(
+            paf::write_paf_into_with_qname_suffix(
                 out,
                 mi,
                 qname,
+                qname_suffix,
                 qlen,
                 None,
                 opt.flag,
@@ -994,10 +1023,11 @@ pub fn format_paf_segment_into(
         if opt.flag.contains(MapFlags::NO_PRINT_2ND) && r.id != r.parent {
             continue;
         }
-        paf::write_paf_into(
+        paf::write_paf_into_with_qname_suffix(
             out,
             mi,
             qname,
+            qname_suffix,
             qlen,
             Some(r),
             opt.flag,
