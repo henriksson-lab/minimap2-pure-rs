@@ -5,6 +5,7 @@ A pure Rust reimplementation of [minimap2](https://github.com/lh3/minimap2) v2.3
 Anyone interested in a pure-Rust aligner should have a look at [rammap](https://www.biorxiv.org/content/10.64898/2026.05.26.726289v1) / [github](https://github.com/jwanglab/rammap). The ambition
 of rammap goes beyond this crate, which merely aims to be a faithful translation of minimap2.
 
+* 2026-08-01: CI added
 * 2026-06-01: Perf-guided RMQ chaining optimization. The translation now tracks version 2.31. Current local hg38/HiFi benchmark numbers are in the performance section; this build is faster than C minimap2 on that run.
 * 2026-05-15: This code is now ready to be tested on real data, but stay vigilant to possible bugs. About 10-20% faster than original code on a large genome, possibly faster on smaller genomes.
 
@@ -308,65 +309,44 @@ SAM headers plus core fields.
 
 ## Performance
 
-### HiFi end-to-end benchmark vs C minimap2
+### 2026-07-14 Public HG002 Matrix vs C minimap2
 
-Comparison against vendored C minimap2 (`2.31-r1302`) using identical input,
-preset, thread count, and prebuilt hg38 `.mmi` index. Query:
-`.tmp/zenodo19703025/HG002.HiFi-10k.fa.gz` (10,000 HG002 HiFi reads).
-Run with `-x map-hifi -t 30` on the local development
-machine on 2026-06-01. Page cache was warm; reported numbers are single
-measured runs from `/usr/bin/time -v`, with output written to disk.
+Original benchmark baseline: vendored C minimap2 `v2.31` at commit
+`3c28777e7e2dcc90f825de1b9f17a89cca7d4452`.
 
-**PAF only (mapping, no alignment)**
+Data sources:
 
-| | Wall | CPU | Peak RSS | Records |
-|---|-----:|----:|---------:|--------:|
-| C minimap2 | 47.77 s | 1977% | 8.66 GiB | 14,741 |
-| Rust       | 42.99 s | 2112% | 9.68 GiB | 14,741 |
-| Rust / C   | 0.900x | 1.07x | 1.12x | — |
+- hg38 FASTA from UCSC `https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.fa.gz`.
+- HG002 benchmark inputs from Zenodo record 19703025, downloaded by
+  `scripts/prepare_zenodo_19703025_hg38_data.sh`.
+- Local `hg38.mmi` built once with C minimap2. Index build time is reported
+  separately and is not included in the mapping roll-up.
 
-**PAF + CIGAR (`-c`, full alignment)**
+Commands used for the public-data rerun:
 
-| | Wall | CPU | Peak RSS | Records |
-|---|-----:|----:|---------:|--------:|
-| C minimap2 | 1:01.15 | 2152% | 16.83 GiB | 12,918 |
-| Rust       | 50.71 s | 2374% | 14.87 GiB | 12,918 |
-| Rust / C   | 0.829x | 1.10x | 0.88x | — |
+```bash
+DATA_DIR=/data/henriksson/github/pres/pres_rustification/.tmp/minimap2_zenodo19703025 \
+  CASES=hifi,ont,wgs,hic RUN_COMPARE=0 \
+  scripts/prepare_zenodo_19703025_hg38_data.sh
 
-Record counts and PAF file sizes are identical in both modes. These are
-single-run local measurements, so small wall-time differences should be treated
-as approximate; the current Rust build is about 10% faster for PAF-only output
-and about 17% faster when emitting CIGAR. Rust used more CPU in both modes,
-more memory for PAF-only output, and less memory when emitting CIGAR.
+minimap2/minimap2 \
+  -d /data/henriksson/github/pres/pres_rustification/.tmp/minimap2_zenodo19703025/hg38.mmi \
+  /data/henriksson/github/pres/pres_rustification/.tmp/minimap2_zenodo19703025/hg38.fa.gz
+```
 
-Key factors: SSE4.1+AVX2 SIMD extension alignment, SSE2 low-level local
-alignment (`ksw_ll_i16`), bounds-check elimination in hot loops, thread-local
-buffer reuse to minimize allocations, RMQ segment-tree update caching, and
-const-generic kernel specialization.
-See [OPTIMIZATION.md](OPTIMIZATION.md) for details.
+Mapping benchmarks were run serially with `/usr/bin/time -v`, `-c`, and
+`-t 30`. Rust and C PAF outputs were byte-identical for every row.
 
-### Larger 30-thread HG002 benchmark matrix
+| Case | Preset | Exact PAF parity | C wall | Rust wall | Original/Rust speedup | C peak RSS | Rust peak RSS | Rust/C RSS |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| HiFi 10k | `map-hifi` | yes | 55.63 s | 46.51 s | 1.196x | 17,430,108 KB | 15,787,840 KB | 0.906x |
+| ONT 10k | `lr:hq` | yes | 58.67 s | 48.12 s | 1.219x | 17,480,416 KB | 16,573,672 KB | 0.948x |
+| WGS 1M pairs | `sr` | yes | 58.70 s | 52.48 s | 1.119x | 8,662,260 KB | 8,784,792 KB | 1.014x |
+| Hi-C 1M pairs | `sr` | yes | 65.99 s | 62.37 s | 1.058x | 8,716,532 KB | 8,732,012 KB | 1.002x |
 
-The table below is a broader local benchmark against vendored C minimap2
-(`2.31-r1302`) on hg38 with `-t 30`, run on 2026-06-01. Each case used
-PAF + CIGAR output (`-c`) and exact PAF byte comparison with `cmp`; all cases
-matched. Timings and peak RSS are single `/usr/bin/time -v` measurements with
-outputs written to disk. CPU is `/usr/bin/time -v`'s "Percent of CPU this job
-got". The hg38 reference was loaded from a prebuilt `.mmi` index.
-
-| Case | Input | Preset | Exact PAF parity | C wall | Rust wall | Rust / C | C CPU | Rust CPU | C peak RSS | Rust peak RSS |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| HiFi 10k | HG002 HiFi 10k reads | `map-hifi` | yes | 1:01.15 | 50.71 s | 0.829x | 2152% | 2374% | 16.83 GiB | 14.87 GiB |
-| ONT 10k | HG002 ONT 10k reads | `lr:hq` | yes | 1:25.34 | 54.50 s | 0.639x | 1658% | 2218% | 16.51 GiB | 15.63 GiB |
-| WGS 1M pairs | HG002 WGS 1M paired reads | `sr` | yes | 1:24.26 | 56.37 s | 0.669x | 1843% | 2320% | 8.27 GiB | 8.39 GiB |
-| Hi-C 1M pairs | HG002 Hi-C 1M paired reads | `sr` | yes | 1:43.12 | 1:09.80 | 0.677x | 1824% | 2313% | 8.29 GiB | 8.33 GiB |
-| HiFi 20,370 | larger HG002 HiFi read set | `map-hifi` | yes | 58.38 s | 52.32 s | 0.896x | 2159% | 2224% | 17.18 GiB | 13.59 GiB |
-| Illumina chunk | larger HG002 paired Illumina chunk | `sr` | yes | 5:54.44 | 2:50.23 | 0.480x | 1617% | 2484% | 8.54 GiB | 8.44 GiB |
-
-In this run the Rust translation was faster in all six cases. Rust kept more
-CPU busy in every case, and the largest speedup was on the larger paired
-Illumina chunk. Peak RSS was close to C minimap2 for the short-read cases and
-lower for the long-read cases.
+Arithmetic mean mapping speedup is 1.15x original/Rust. Arithmetic mean
+Rust/C peak RSS ratio is 0.97x. The local hg38 index build took 85.75 s wall
+and 12,531,540 KB peak RSS with C minimap2.
 
 ## License
 
