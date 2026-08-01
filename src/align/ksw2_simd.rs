@@ -6,7 +6,9 @@ use std::arch::x86_64::*;
 
 use std::cell::RefCell;
 
-use super::ksw2::{push_cigar_fn, KswResult, KSW_NEG_INF};
+use super::ksw2::KswResult;
+#[cfg(target_arch = "x86_64")]
+use super::ksw2::{push_cigar_fn, KSW_NEG_INF};
 use crate::flags::KswFlags;
 
 // Thread-local scratch buffers for KSW2 kernels.
@@ -17,6 +19,7 @@ thread_local! {
 }
 
 #[inline]
+#[cfg(target_arch = "x86_64")]
 fn ksw_apply_zdrop_rot(ez: &mut KswResult, h: i32, r: i32, t: i32, zdrop: i32, e: i8) -> bool {
     if h > ez.max {
         ez.max = h;
@@ -34,6 +37,7 @@ fn ksw_apply_zdrop_rot(ez: &mut KswResult, h: i32, r: i32, t: i32, zdrop: i32, e
     false
 }
 
+#[cfg(target_arch = "x86_64")]
 fn backtrack_rotated(
     bt: &[u8],
     off: &[i32],
@@ -131,6 +135,11 @@ pub fn has_sse41() -> bool {
     is_x86_feature_detected!("sse4.1")
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub fn has_sse41() -> bool {
+    false
+}
+
 /// Runtime check: true if AVX2 is available; honors `MM2RS_DISABLE_AVX2`.
 #[cfg(target_arch = "x86_64")]
 pub fn has_avx2() -> bool {
@@ -138,6 +147,11 @@ pub fn has_avx2() -> bool {
         return false;
     }
     is_x86_feature_detected!("avx2")
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn has_avx2() -> bool {
+    false
 }
 
 /// Faithful translation of ksw_extz2_sse2() from ksw2_extz2_sse.c.
@@ -4115,6 +4129,7 @@ mod tests {
         assert_eq!(simd.max_t, 284);
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_extd2_sr_left_extension_350555_avx2_matches_sse41() {
         if !has_sse41() || !has_avx2() {
@@ -4157,6 +4172,7 @@ mod tests {
         assert_eq!(avx2.reach_end, sse41.reach_end);
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_score_track_exact_avx2_matches_sse2_randomized() {
         if !has_avx2() {
@@ -4554,6 +4570,7 @@ mod tests {
         assert_eq!(mismatches, 0, "SIMD and scalar extension CIGARs differ");
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_exts2_score_only_reproducer_matches_scalar() {
         if !has_sse2() {
@@ -4669,6 +4686,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_exts2_exact_reproducer_matches_scalar() {
         if !has_sse2() {
