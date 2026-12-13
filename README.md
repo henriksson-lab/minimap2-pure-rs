@@ -5,6 +5,7 @@ A pure Rust reimplementation of [minimap2](https://github.com/lh3/minimap2) v2.3
 Anyone interested in a pure-Rust aligner should have a look at [rammap](https://www.biorxiv.org/content/10.64898/2026.05.26.726289v1) / [github](https://github.com/jwanglab/rammap). The ambition
 of rammap goes beyond this crate, which merely aims to be a faithful translation of minimap2.
 
+* **2026-12-13 — v0.5.4** improves error handling, adds opt-in `.mmi` validation, and speeds up the conformance checker. CI now runs the Rust test suite, with fixture-dependent tests available separately.
 * 2026-08-01: CI added
 * 2026-06-01: Perf-guided RMQ chaining optimization. The translation now tracks version 2.31. Current local hg38/HiFi benchmark numbers are in the performance section; this build is faster than C minimap2 on that run.
 * 2026-05-15: This code is now ready to be tested on real data, but stay vigilant to possible bugs. About 10-20% faster than original code on a large genome, possibly faster on smaller genomes.
