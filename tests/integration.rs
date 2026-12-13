@@ -216,14 +216,18 @@ fn test_eqx_cigar() {
 
 // === File-based integration tests using minimap2 test data ===
 
+fn require_files(paths: &[&str]) {
+    for path in paths {
+        assert!(Path::new(path).is_file(), "missing test file: {path}");
+    }
+}
+
 fn map_file_pair(
     ref_path: &str,
     qry_path: &str,
     preset: Option<&str>,
 ) -> Vec<(String, map::MapResult)> {
-    if !Path::new(ref_path).exists() || !Path::new(qry_path).exists() {
-        return Vec::new(); // skip if test data not available
-    }
+    require_files(&[ref_path, qry_path]);
     let (io, mut mo) = setup_opts(preset);
     let mi = MmIdx::build_from_file(
         ref_path,
@@ -240,7 +244,7 @@ fn map_file_pair(
 
     let mut fp = minimap2::bseq::BseqFile::open(qry_path).unwrap();
     let mut results = Vec::new();
-    while let Ok(Some(rec)) = fp.read_record() {
+    while let Some(rec) = fp.read_record().unwrap() {
         let result = map::map_query(&mi, &mo, &rec.name, &rec.seq);
         results.push((rec.name, result));
     }
@@ -313,16 +317,12 @@ fn sam_core_fields(output: &str) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "requires the external yeast RNA fixture"]
 fn test_cli_jump_and_pass1_match_on_real_data() {
     let ref_path = "data/conformance/external_small/yeast_rna/yeast.fa";
     let qry_path = "data/conformance/external_small/yeast_rna/rna.200.fq";
     let bed_path = "data/conformance/external_small/yeast_rna/junctions.bed";
-    if !Path::new(ref_path).exists()
-        || !Path::new(qry_path).exists()
-        || !Path::new(bed_path).exists()
-    {
-        return;
-    }
+    require_files(&[ref_path, qry_path, bed_path]);
 
     let jump_out = command_stdout(
         rust_bin(),
@@ -341,16 +341,12 @@ fn test_cli_jump_and_pass1_match_on_real_data() {
 }
 
 #[test]
+#[ignore = "requires the external yeast RNA fixture"]
 fn test_dumped_index_preserves_jump_db_for_mapping() {
     let ref_path = "data/conformance/external_small/yeast_rna/yeast.fa";
     let qry_path = "data/conformance/external_small/yeast_rna/rna.200.fq";
     let bed_path = "data/conformance/external_small/yeast_rna/junctions.bed";
-    if !Path::new(ref_path).exists()
-        || !Path::new(qry_path).exists()
-        || !Path::new(bed_path).exists()
-    {
-        return;
-    }
+    require_files(&[ref_path, qry_path, bed_path]);
 
     let idx = tempfile::NamedTempFile::new().unwrap();
     let idx_path = idx.path().to_str().unwrap().to_string();
@@ -389,15 +385,13 @@ fn test_dumped_index_preserves_jump_db_for_mapping() {
 }
 
 #[test]
+#[ignore = "requires upstream minimap2/test files"]
 fn test_mt_genome_mapping() {
     let results = map_file_pair(
         "minimap2/test/MT-human.fa",
         "minimap2/test/MT-orang.fa",
         None,
     );
-    if results.is_empty() {
-        return;
-    } // skip if files not found
     assert_eq!(results.len(), 1);
     assert!(
         !results[0].1.regs.is_empty(),
@@ -414,11 +408,9 @@ fn test_mt_genome_mapping() {
 }
 
 #[test]
+#[ignore = "requires upstream minimap2/test files"]
 fn test_inversion_mapping() {
     let results = map_file_pair("minimap2/test/t-inv.fa", "minimap2/test/q-inv.fa", None);
-    if results.is_empty() {
-        return;
-    }
     assert_eq!(results.len(), 2);
     // Both reads should map
     assert!(!results[0].1.regs.is_empty(), "read1 should map");
@@ -426,11 +418,9 @@ fn test_inversion_mapping() {
 }
 
 #[test]
+#[ignore = "requires upstream minimap2/test files"]
 fn test_x3s_mapping() {
     let results = map_file_pair("minimap2/test/x3s-ref.fa", "minimap2/test/x3s-qry.fa", None);
-    if results.is_empty() {
-        return;
-    }
     assert_eq!(results.len(), 1);
     assert!(!results[0].1.regs.is_empty(), "x3s query should map");
     let r = &results[0].1.regs[0];
@@ -439,10 +429,9 @@ fn test_x3s_mapping() {
 }
 
 #[test]
+#[ignore = "requires upstream minimap2/test files"]
 fn test_mt_with_cigar() {
-    if !Path::new("minimap2/test/MT-human.fa").exists() {
-        return;
-    }
+    require_files(&["minimap2/test/MT-human.fa", "minimap2/test/MT-orang.fa"]);
     let (io, mut mo) = setup_opts(None);
     mo.flag |= MapFlags::CIGAR | MapFlags::OUT_CG;
     let mi = MmIdx::build_from_file(
@@ -503,10 +492,9 @@ fn test_mt_with_cigar() {
 }
 
 #[test]
+#[ignore = "requires upstream minimap2/test files"]
 fn test_x3s_cigar_matches_c() {
-    if !Path::new("minimap2/test/x3s-ref.fa").exists() {
-        return;
-    }
+    require_files(&["minimap2/test/x3s-qry.fa", "minimap2/test/x3s-ref.fa"]);
     let (io, mut mo) = setup_opts(None);
     mo.flag |= MapFlags::CIGAR | MapFlags::OUT_CG;
     let mi = MmIdx::build_from_file(
@@ -538,11 +526,10 @@ fn test_x3s_cigar_matches_c() {
 }
 
 #[test]
+#[ignore = "requires upstream minimap2/test files"]
 fn test_sam_cigar_seq_consistency() {
     // Verify CIGAR query consumption equals SEQ length (critical for samtools)
-    if !Path::new("minimap2/test/MT-human.fa").exists() {
-        return;
-    }
+    require_files(&["minimap2/test/MT-human.fa", "minimap2/test/MT-orang.fa"]);
     let (io, mut mo) = setup_opts(None);
     mo.flag |= MapFlags::CIGAR | MapFlags::OUT_SAM;
     let mi = MmIdx::build_from_file(
@@ -667,10 +654,9 @@ fn cigar_ref_consumed(cigar: &[u32]) -> i32 {
 /// This catches the bug where the right extension ends early, leaving
 /// ~60-100bp unaccounted for between CIGAR and coordinates.
 #[test]
+#[ignore = "requires upstream minimap2/test files"]
 fn test_cigar_qlen_equals_qe_minus_qs() {
-    if !Path::new("minimap2/test/MT-human.fa").exists() {
-        return;
-    }
+    require_files(&["minimap2/test/MT-human.fa", "minimap2/test/MT-orang.fa"]);
     let (io, mut mo) = setup_opts(None);
     mo.flag |= MapFlags::CIGAR | MapFlags::OUT_CG;
     let mi = MmIdx::build_from_file(
@@ -730,10 +716,9 @@ fn test_cigar_qlen_equals_qe_minus_qs() {
 /// Test 2: CIGAR query consumption consistency for map-hifi preset on MT data.
 /// Uses the HiFi preset which is where the 462/649 differences were observed.
 #[test]
+#[ignore = "requires upstream minimap2/test files"]
 fn test_hifi_cigar_qlen_consistency() {
-    if !Path::new("minimap2/test/MT-human.fa").exists() {
-        return;
-    }
+    require_files(&["minimap2/test/MT-human.fa", "minimap2/test/MT-orang.fa"]);
     let (io, mut mo) = setup_opts(Some("map-hifi"));
     mo.flag |= MapFlags::CIGAR | MapFlags::OUT_CG;
     let mi = MmIdx::build_from_file(
@@ -779,10 +764,9 @@ fn test_hifi_cigar_qlen_consistency() {
 /// Test 3: SAM CIGAR consistency -- sum of query-consuming ops must equal query length.
 /// For SAM, the CIGAR includes soft clips, so M+I+S+=/X must equal full query length.
 #[test]
+#[ignore = "requires upstream minimap2/test files"]
 fn test_sam_cigar_equals_query_length() {
-    if !Path::new("minimap2/test/MT-human.fa").exists() {
-        return;
-    }
+    require_files(&["minimap2/test/MT-human.fa", "minimap2/test/MT-orang.fa"]);
     let (io, mut mo) = setup_opts(None);
     mo.flag |= MapFlags::CIGAR | MapFlags::OUT_SAM;
     let mi = MmIdx::build_from_file(
@@ -850,10 +834,9 @@ fn test_sam_cigar_equals_query_length() {
 /// consistent with the CIGAR. Specifically: the sum of aligned query bases
 /// from the CIGAR should exactly equal qe - qs (no gap).
 #[test]
+#[ignore = "requires upstream minimap2/test files"]
 fn test_right_extension_endpoint() {
-    if !Path::new("minimap2/test/MT-human.fa").exists() {
-        return;
-    }
+    require_files(&["minimap2/test/MT-human.fa", "minimap2/test/MT-orang.fa"]);
 
     // Test with multiple presets to catch preset-specific issues
     for preset in &[None, Some("map-hifi"), Some("map-ont")] {
@@ -934,10 +917,9 @@ fn test_right_extension_endpoint() {
 /// Map MT-orang to MT-human and dump detailed alignment info to help debug
 /// the "last M before S is too short" pattern.
 #[test]
+#[ignore = "requires upstream minimap2/test files"]
 fn test_right_extension_diagnostic() {
-    if !Path::new("minimap2/test/MT-human.fa").exists() {
-        return;
-    }
+    require_files(&["minimap2/test/MT-human.fa", "minimap2/test/MT-orang.fa"]);
     let (io, mut mo) = setup_opts(None);
     mo.flag |= MapFlags::CIGAR | MapFlags::OUT_CG;
     let mi = MmIdx::build_from_file(
@@ -1078,18 +1060,15 @@ fn test_gapfill_cigar_covers_full_gap() {
 /// This catches the remaining alignment difference that only manifests
 /// with longer right extensions (>100bp).
 #[test]
+#[ignore = "requires C minimap2"]
 fn test_chr11_cigar_vs_c() {
-    if !Path::new("minimap2/minimap2").exists()
-        || !Path::new("target/release/minimap2-pure-rs").exists()
-    {
-        return;
-    }
+    require_files(&["minimap2/minimap2"]);
     let reference = "tests/data/chr11_bug_window.fa";
     let query = "tests/data/chr11_bug_query.fq";
 
     let args = ["-c", "-x", "map-hifi", reference, query];
     let c_lines = non_header_lines(&command_stdout("minimap2/minimap2", &args));
-    let rust_lines = non_header_lines(&command_stdout("target/release/minimap2-pure-rs", &args));
+    let rust_lines = non_header_lines(&command_stdout(rust_bin(), &args));
 
     assert_eq!(
         c_lines,
@@ -1106,15 +1085,11 @@ fn test_chr11_cigar_vs_c() {
 /// minimap2's squeezed `n_a` boundary and selected a shorter right-extension
 /// window for a secondary chr18 alignment.
 #[test]
+#[ignore = "requires C minimap2 and the external Zenodo fixture"]
 fn test_zenodo_19703025_ont_hg38_a6933_vs_c() {
-    if !Path::new("minimap2/minimap2").exists() {
-        return;
-    }
     let reference = "/tmp/hg38.fa.gz";
     let query = ".tmp/zenodo19703025/ONT-a6933.fa";
-    if !Path::new(reference).exists() || !Path::new(query).exists() {
-        return;
-    }
+    require_files(&["minimap2/minimap2", reference, query]);
 
     let args = ["-c", "-x", "lr:hq", "-t", "1", reference, query];
     let c_lines = non_header_lines(&command_stdout("minimap2/minimap2", &args));
@@ -1130,12 +1105,9 @@ fn test_zenodo_19703025_ont_hg38_a6933_vs_c() {
 }
 
 #[test]
+#[ignore = "requires C minimap2 and upstream minimap2/test files"]
 fn test_cli_fixture_parity_matrix() {
-    if !Path::new("minimap2/minimap2").exists()
-        || !Path::new("target/release/minimap2-pure-rs").exists()
-    {
-        return;
-    }
+    require_files(&["minimap2/minimap2"]);
 
     let paf_cases: &[(&str, &[&str])] = &[
         (
@@ -1208,7 +1180,7 @@ fn test_cli_fixture_parity_matrix() {
 
     for &(name, args) in paf_cases {
         let c_lines = non_header_lines(&command_stdout("minimap2/minimap2", args));
-        let rust_lines = non_header_lines(&command_stdout("target/release/minimap2-pure-rs", args));
+        let rust_lines = non_header_lines(&command_stdout(rust_bin(), args));
         assert_eq!(c_lines, rust_lines, "{} differs", name);
     }
 
@@ -1242,7 +1214,7 @@ fn test_cli_fixture_parity_matrix() {
 
     for &(name, args) in sam_cases {
         let c_fields = sam_core_fields(&command_stdout("minimap2/minimap2", args));
-        let rust_fields = sam_core_fields(&command_stdout("target/release/minimap2-pure-rs", args));
+        let rust_fields = sam_core_fields(&command_stdout(rust_bin(), args));
         assert_eq!(c_fields, rust_fields, "{} SAM core fields differ", name);
     }
 }

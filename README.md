@@ -261,12 +261,17 @@ src/
 
 ## Testing
 
+`cargo test` runs the self-contained tests. Integration tests that need
+external files or the C executable are marked as ignored with a reason.
+Opt in after providing the prerequisites. An explicitly requested test
+fails if a required file is missing. CLI tests use the Rust binary built by Cargo.
+
 ```bash
-# Unit tests
+# Unit tests, self-contained integration tests and doctests
 cargo test
 
-# Integration tests against C minimap2
-cargo test --test integration
+# Run a specific external test by name
+cargo test --test integration test_chr11_cigar_vs_c -- --ignored --exact
 
 # Fixture parity matrix against C minimap2
 scripts/parity_matrix.py
@@ -298,8 +303,8 @@ scripts/conformance_matrix.py data/conformance/external_small/conformance_manife
 # Heavier real-world external runs from the same downloaded inputs
 scripts/conformance_matrix.py data/conformance/external_small/conformance_full_manifest.tsv
 
-# All tests
-cargo test --all
+# All integration tests, including the optional cases
+cargo test --test integration -- --include-ignored
 ```
 
 The conformance manifest runner is intended for datasets too large or
