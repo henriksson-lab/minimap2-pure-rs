@@ -2685,6 +2685,7 @@ fn compute_cigar_stats(
 /// Perform DP alignment for all regions, filling CIGAR and extra fields.
 ///
 /// Simplified version of mm_align_skeleton() from align.c.
+/// If `qlen` does not match the length of `qstr`, the regions and anchors are left unchanged.
 ///
 /// # Parameters
 /// * `opt` - mapping options (penalties, bandwidth, splice/flags, thresholds)
@@ -2701,7 +2702,7 @@ pub fn align_skeleton(
     regs: &mut Vec<AlignReg>,
     a: &mut [Mm128],
 ) {
-    if regs.is_empty() {
+    if regs.is_empty() || usize::try_from(qlen).ok() != Some(qstr.len()) {
         return;
     }
 
@@ -2745,15 +2746,19 @@ pub fn align_skeleton(
     // Encode query (forward and reverse complement) using thread-local buffers
     let mut qseq_fwd = ALIGN_QSEQ_FWD.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let mut qseq_rev = ALIGN_QSEQ_REV.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    let ql = qlen as usize;
+    let ql = qstr.len();
     qseq_fwd.clear();
     qseq_fwd.resize(ql, 0);
     qseq_rev.clear();
     qseq_rev.resize(ql, 0);
-    for i in 0..ql {
-        let c = unsafe { *SEQ_NT4_TABLE.get_unchecked(*qstr.get_unchecked(i) as usize) };
-        qseq_fwd[i] = c;
-        qseq_rev[ql - 1 - i] = if c < 4 { 3 - c } else { 4 };
+    for ((&base, fwd), rev) in qstr
+        .iter()
+        .zip(&mut qseq_fwd)
+        .zip(qseq_rev.iter_mut().rev())
+    {
+        let c = SEQ_NT4_TABLE[base as usize];
+        *fwd = c;
+        *rev = if c < 4 { 3 - c } else { 4 };
     }
 
     // Generate scoring matrix
@@ -3001,6 +3006,25 @@ fn apply_splice_trans_strand_dp_adjust(
 mod tests {
     use super::*;
     use score::gen_simple_mat;
+
+    #[test]
+    fn align_skeleton_leaves_inputs_unchanged_when_query_length_mismatches() {
+        let mi = MmIdx::new(1, 1, 0, crate::flags::IdxFlags::empty());
+        let anchors = [Mm128::new(1, 2), Mm128::new(3, 4)];
+        for qlen in [-1, 0, 2] {
+            let mut work = anchors;
+            let mut regs = vec![AlignReg {
+                as_: 1,
+                cnt: 1,
+                ..AlignReg::default()
+            }];
+            align_skeleton(&MapOpt::default(), &mi, qlen, b"A", &mut regs, &mut work);
+            assert_eq!(regs.len(), 1);
+            assert_eq!(regs[0].as_, 1);
+            assert_eq!(regs[0].cnt, 1);
+            assert_eq!(work, anchors);
+        }
+    }
 
     #[test]
     fn test_align_pair() {

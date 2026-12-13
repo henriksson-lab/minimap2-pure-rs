@@ -16,6 +16,13 @@ use std::time::{Duration, Instant};
 
 const PAF_CHUNK_FRAGMENTS: usize = 64;
 
+fn mapping_thread_pool(n_threads: usize) -> io::Result<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(n_threads)
+        .build()
+        .map_err(io::Error::other)
+}
+
 fn add_rg_tag(line: &mut String, rg_id: Option<&str>) {
     let Some(rg_id) = rg_id else {
         return;
@@ -142,10 +149,7 @@ pub fn map_file_paf(mi: &MmIdx, opt: &MapOpt, path: &str, n_threads: usize) -> i
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
 
     // Set up rayon thread pool
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     loop {
         let batch = fp.read_batch(opt.mini_batch_size, false)?;
@@ -206,10 +210,7 @@ pub fn map_file_paf_split(
     let part_opts = prepare_part_opts(parts, opt);
     let rid_shifts = rid_shifts(parts);
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     loop {
         let batch = fp.read_batch(opt.mini_batch_size, false)?;
@@ -296,10 +297,7 @@ fn map_file_sam_records<W: Write>(
     let mut fp = BseqFile::open(path)?;
     let rg_id = rg.and_then(sam::read_group_id);
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     let with_qual = !opt.flag.contains(MapFlags::NO_QUAL);
     loop {
@@ -400,10 +398,7 @@ pub fn map_file_sam_split(
 
     let part_opts = prepare_part_opts(parts, opt);
     let rid_shifts = rid_shifts(parts);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     let with_qual = !opt.flag.contains(MapFlags::NO_QUAL);
     loop {
@@ -489,10 +484,7 @@ pub fn write_split_single_part_records(
     let mut out = OpenOptions::new()
         .append(true)
         .open(split::split_tmp_path(prefix, part_idx))?;
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     let with_qual = !opt.flag.contains(MapFlags::NO_QUAL);
     loop {
@@ -556,10 +548,7 @@ pub fn map_file_single_split_disk(
         writeln!(out, "{}", hdr)?;
     }
 
-    let _pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let _pool = mapping_thread_pool(n_threads)?;
     let with_qual = !opt.flag.contains(MapFlags::NO_QUAL);
     loop {
         let batch = fp.read_batch(opt.mini_batch_size, with_qual)?;
@@ -691,10 +680,7 @@ pub fn map_file_frag_paf(mi: &MmIdx, opt: &MapOpt, path: &str, n_threads: usize)
     let mut n_batches = 0usize;
     let mut n_fragments = 0usize;
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     loop {
         let start = Instant::now();
@@ -764,10 +750,7 @@ pub fn map_files_frag_paf(
     let mut n_batches = 0usize;
     let mut n_fragments = 0usize;
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     loop {
         let start = Instant::now();
@@ -840,10 +823,7 @@ pub fn map_file_frag_paf_split(
     let part_opts = prepare_part_opts(parts, opt);
     let shifts = rid_shifts(parts);
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     loop {
         let batch = read_fragment_batch(&mut fp, &mut pending, opt.mini_batch_size, false)?;
@@ -881,10 +861,7 @@ pub fn map_files_frag_paf_split(
     let part_opts = prepare_part_opts(parts, opt);
     let shifts = rid_shifts(parts);
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     loop {
         let batch = read_multi_file_fragment_batch(&mut fps, opt.mini_batch_size, false)?;
@@ -974,10 +951,7 @@ fn map_file_frag_sam_records<W: Write>(
     let mut pending = None;
     let rg_id = rg.and_then(sam::read_group_id);
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     let with_qual = !opt.flag.contains(MapFlags::NO_QUAL);
     loop {
@@ -1027,10 +1001,7 @@ fn map_files_frag_sam_records<W: Write>(
         .collect::<io::Result<Vec<_>>>()?;
     let rg_id = rg.and_then(sam::read_group_id);
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     let with_qual = !opt.flag.contains(MapFlags::NO_QUAL);
     loop {
@@ -1083,10 +1054,7 @@ pub fn map_file_frag_sam_split(
 
     let part_opts = prepare_part_opts(parts, opt);
     let shifts = rid_shifts(parts);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     let with_qual = !opt.flag.contains(MapFlags::NO_QUAL);
     loop {
@@ -1139,10 +1107,7 @@ pub fn map_files_frag_sam_split(
 
     let part_opts = prepare_part_opts(parts, opt);
     let shifts = rid_shifts(parts);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     let with_qual = !opt.flag.contains(MapFlags::NO_QUAL);
     loop {
@@ -1590,10 +1555,7 @@ pub fn map_file_interleaved_pe_sam(
     writeln!(out, "{}", hdr)?;
     let rg_id = rg.and_then(sam::read_group_id);
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     loop {
         // Read pairs from interleaved file
@@ -1709,10 +1671,7 @@ pub fn map_file_interleaved_pe_sam_split(
 
     let part_opts = prepare_part_opts(parts, opt);
     let rid_shifts = rid_shifts(parts);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     loop {
         let mut pairs: Vec<(BseqRecord, BseqRecord)> = Vec::new();
@@ -1871,10 +1830,7 @@ fn map_file_pe_sam_records<W: Write>(
     let mut fp2 = BseqFile::open(path2)?;
     let rg_id = rg.and_then(sam::read_group_id);
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     loop {
         // Read pairs
@@ -1973,10 +1929,7 @@ pub fn map_file_pe_sam_split(
 
     let part_opts = prepare_part_opts(parts, opt);
     let rid_shifts = rid_shifts(parts);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     loop {
         let pairs = read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size, true)?;
@@ -2484,10 +2437,7 @@ pub fn map_file_pe_paf(
     let mut n_batches = 0usize;
     let mut n_pairs = 0usize;
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     loop {
         let start = Instant::now();
@@ -2557,32 +2507,19 @@ fn map_file_pe_paf_pipelined(
 
     let (batch_tx, batch_rx) = mpsc::sync_channel::<BatchMsg>(2);
     let (out_tx, out_rx) = mpsc::sync_channel::<OutputMsg>(2);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
-    std::thread::scope(|scope| -> io::Result<()> {
-        let reader = scope.spawn(move || -> io::Result<()> {
-            let mut fp1 = BseqFile::open(path1)?;
-            let mut fp2 = BseqFile::open(path2)?;
-            loop {
-                let pairs =
-                    read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size, false)?;
-                let done = pairs.is_empty();
-                if batch_tx.send(Ok(Some(pairs))).is_err() {
-                    return Ok(());
-                }
-                if done {
-                    return Ok(());
-                }
-            }
-        });
-
-        let writer = scope.spawn(move || -> io::Result<()> {
+    std::thread::scope(move |scope| -> io::Result<()> {
+        // Start the writer first. If the reader cannot start, disconnecting
+        // the output channel lets the writer exit before it locks stdout.
+        let writer = std::thread::Builder::new().spawn_scoped(scope, move || {
+            let mut messages = out_rx.into_iter();
+            let Some(first) = messages.next() else {
+                return Ok(());
+            };
             let stdout = io::stdout();
             let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
-            while let Ok(msg) = out_rx.recv() {
+            for msg in std::iter::once(first).chain(messages) {
                 let Some(buffers) = msg? else {
                     break;
                 };
@@ -2591,7 +2528,24 @@ fn map_file_pe_paf_pipelined(
                 }
             }
             out.flush()
-        });
+        })?;
+
+        let reader =
+            std::thread::Builder::new().spawn_scoped(scope, move || -> io::Result<()> {
+                let mut fp1 = BseqFile::open(path1)?;
+                let mut fp2 = BseqFile::open(path2)?;
+                loop {
+                    let pairs =
+                        read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size, false)?;
+                    let done = pairs.is_empty();
+                    if batch_tx.send(Ok(Some(pairs))).is_err() {
+                        return Ok(());
+                    }
+                    if done {
+                        return Ok(());
+                    }
+                }
+            })?;
 
         let mut map_status = Ok(());
         for msg in batch_rx {
@@ -2622,12 +2576,12 @@ fn map_file_pe_paf_pipelined(
         }
         let _ = out_tx.send(Ok(None));
 
-        let reader_status = reader.join().map_err(|_| {
-            io::Error::new(io::ErrorKind::Other, "paired PAF reader thread panicked")
-        })?;
-        let writer_status = writer.join().map_err(|_| {
-            io::Error::new(io::ErrorKind::Other, "paired PAF writer thread panicked")
-        })?;
+        let reader_status = reader.join();
+        let writer_status = writer.join();
+        let reader_status =
+            reader_status.map_err(|_| io::Error::other("paired PAF reader thread panicked"))?;
+        let writer_status =
+            writer_status.map_err(|_| io::Error::other("paired PAF writer thread panicked"))?;
         reader_status?;
         map_status?;
         writer_status
@@ -2714,10 +2668,7 @@ pub fn map_file_pe_paf_split(
 
     let part_opts = prepare_part_opts(parts, opt);
     let rid_shifts = rid_shifts(parts);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     loop {
         let pairs = read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size, false)?;
@@ -2809,10 +2760,7 @@ pub fn map_file_interleaved_pe_paf_split(
 
     let part_opts = prepare_part_opts(parts, opt);
     let rid_shifts = rid_shifts(parts);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .unwrap();
+    let pool = mapping_thread_pool(n_threads)?;
 
     loop {
         let mut pairs: Vec<(BseqRecord, BseqRecord)> = Vec::new();

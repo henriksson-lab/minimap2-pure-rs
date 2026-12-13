@@ -1,4 +1,4 @@
-use super::MmIdx;
+use super::{bucket::IdxBucket, MmIdx};
 use crate::flags::IdxFlags;
 #[cfg(test)]
 use crate::junc::JUNC_ANNO;
@@ -8,6 +8,8 @@ use std::io::{self, BufRead, BufWriter, Read, Write};
 
 const MM2RS_ALT_MAGIC: &[u8; 4] = b"ALT\0";
 const MM2RS_JUMP_MAGIC: &[u8; 4] = b"JJP\0";
+#[cfg(target_endian = "little")]
+const ARRAY_READ_BYTES: usize = 1 << 20;
 
 /// Write an index to a binary .mmi file. Matches upstream `mm_idx_dump()`.
 ///
@@ -84,7 +86,7 @@ fn idx_dump_inner<W: Write>(w: &mut W, mi: &MmIdx, write_extensions: bool) -> io
                 let offset = (val >> 32) as usize;
                 let count = (val as u32) as usize;
                 let new_offset = compact_p.len() as u64;
-                compact_p.extend_from_slice(&b.p[offset..offset + count]);
+                compact_p.extend_from_slice(bucket_positions(&b.p, offset, count)?);
                 kv_pairs.push(key);
                 kv_pairs.push((new_offset << 32) | count as u64);
             }
@@ -173,9 +175,7 @@ fn u64_slice_as_bytes_mut(s: &mut [u64]) -> &mut [u8] {
 
 #[cfg(target_endian = "little")]
 fn read_u32_array<R: Read>(r: &mut R, n: usize) -> io::Result<Vec<u32>> {
-    let mut v = vec![0u32; n];
-    r.read_exact(u32_slice_as_bytes_mut(&mut v))?;
-    Ok(v)
+    read_le_array(r, n, u32_slice_as_bytes_mut, |_| Ok(()))
 }
 
 #[cfg(not(target_endian = "little"))]
@@ -190,21 +190,57 @@ fn read_u32_array<R: Read>(r: &mut R, n: usize) -> io::Result<Vec<u32>> {
 }
 
 #[cfg(target_endian = "little")]
-fn read_u64_array<R: Read>(r: &mut R, n: usize) -> io::Result<Vec<u64>> {
-    let mut v = vec![0u64; n];
-    r.read_exact(u64_slice_as_bytes_mut(&mut v))?;
-    Ok(v)
+fn read_u64_array<R: Read>(
+    r: &mut R,
+    n: usize,
+    check_chunk: impl FnMut(&[u64]) -> io::Result<()>,
+) -> io::Result<Vec<u64>> {
+    read_le_array(r, n, u64_slice_as_bytes_mut, check_chunk)
 }
 
 #[cfg(not(target_endian = "little"))]
-fn read_u64_array<R: Read>(r: &mut R, n: usize) -> io::Result<Vec<u64>> {
+fn read_u64_array<R: Read>(
+    r: &mut R,
+    n: usize,
+    mut check_chunk: impl FnMut(&[u64]) -> io::Result<()>,
+) -> io::Result<Vec<u64>> {
     let mut v = Vec::with_capacity(n);
     for _ in 0..n {
         let mut buf = [0u8; 8];
         r.read_exact(&mut buf)?;
-        v.push(u64::from_le_bytes(buf));
+        let value = u64::from_le_bytes(buf);
+        check_chunk(std::slice::from_ref(&value))?;
+        v.push(value);
     }
     Ok(v)
+}
+
+#[cfg(target_endian = "little")]
+fn read_le_array<T: Copy + Default>(
+    r: &mut impl Read,
+    n: usize,
+    as_bytes: fn(&mut [T]) -> &mut [u8],
+    mut check_chunk: impl FnMut(&[T]) -> io::Result<()>,
+) -> io::Result<Vec<T>> {
+    let mut values = Vec::new();
+    let chunk_len = ARRAY_READ_BYTES / std::mem::size_of::<T>();
+    while values.len() < n {
+        let start = values.len();
+        let count = (n - start).min(chunk_len);
+        values.try_reserve(count).map_err(io::Error::other)?;
+        values.resize(start + count, T::default());
+        let chunk = &mut values[start..];
+        r.read_exact(as_bytes(chunk))?;
+        check_chunk(chunk)?;
+    }
+    Ok(values)
+}
+
+fn bucket_positions(positions: &[u64], offset: usize, count: usize) -> io::Result<&[u64]> {
+    positions
+        .get(offset..)
+        .and_then(|remaining| remaining.get(..count))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid bucket position range"))
 }
 
 /// Load an index from a binary .mmi file. Matches mm_idx_load().
@@ -239,19 +275,42 @@ fn idx_load_buf_inner<R: BufRead>(r: &mut R, read_extensions: bool) -> io::Resul
 fn idx_load_core<R: Read>(r: &mut R) -> io::Result<Option<MmIdx>> {
     // Magic
     let mut magic = [0u8; 4];
-    if r.read_exact(&mut magic).is_err() {
-        return Ok(None);
+    match r.read_exact(&mut magic[..1]) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
     }
+    r.read_exact(&mut magic[1..])?;
     if &magic != MM_IDX_MAGIC {
         return Ok(None);
     }
     // Header
-    let header_vec = read_u32_array(r, 5)?;
-    let header: [u32; 5] = header_vec.try_into().unwrap();
-    let [w, k, b, n_seq, flag] = header;
-    let idx_flags = IdxFlags::from_bits_truncate(flag as i32);
+    let (w, k, b, n_seq, flag) = (
+        read_u32(r)?,
+        read_u32(r)?,
+        read_u32(r)?,
+        read_u32(r)?,
+        read_u32(r)?,
+    );
+    let (w, k, b) = (w as i32, k as i32, b as i32);
+    #[cfg(feature = "validateinput")]
+    if !crate::sketch::valid_sketch_parameters(w, k) || !(0..=2 * k).contains(&b) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid index sketch parameters",
+        ));
+    }
 
-    let mut mi = MmIdx::new(w as i32, k as i32, b as i32, idx_flags);
+    let idx_flags = IdxFlags::from_bits_truncate(flag as i32);
+    let b = b.min(k.saturating_mul(2));
+    let n_buckets = u32::try_from(b).ok().and_then(|b| 1usize.checked_shl(b));
+    let Some(n_buckets) = n_buckets else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid index bucket bits",
+        ));
+    };
+    let mut mi = MmIdx::empty(w.max(1), k, b, idx_flags);
 
     // Sequence metadata
     let mut sum_len: u64 = 0;
@@ -278,8 +337,22 @@ fn idx_load_core<R: Read>(r: &mut R) -> io::Result<Option<MmIdx>> {
         sum_len += len as u64;
     }
 
+    // The low 32 bits encode the position and strand. Store their exclusive
+    // upper bound once per reference, including for contigs longer than 2^31.
+    #[cfg(feature = "validateinput")]
+    let position_limits: Vec<_> = mi
+        .seqs
+        .iter()
+        .map(|seq| u64::from(seq.len.min(1 << 31)) << 1)
+        .collect();
+    #[cfg(feature = "validateinput")]
+    let check_positions = |chunk: &[u64]| validate_positions(&position_limits, chunk);
+    #[cfg(not(feature = "validateinput"))]
+    let check_positions = |_: &[u64]| Ok(());
+
     // Buckets
-    for bucket in &mut mi.buckets {
+    for _ in 0..n_buckets {
+        let mut bucket = IdxBucket::new();
         let mut n_buf = [0u8; 4];
         r.read_exact(&mut n_buf)?;
         let n = i32::from_le_bytes(n_buf);
@@ -290,38 +363,91 @@ fn idx_load_core<R: Read>(r: &mut R) -> io::Result<Option<MmIdx>> {
             ));
         }
         let n = n as usize;
-        bucket.p = read_u64_array(r, n)?;
+        bucket.p = read_u64_array(r, n, check_positions)?;
         let mut size_buf = [0u8; 4];
         r.read_exact(&mut size_buf)?;
         let size = u32::from_le_bytes(size_buf) as usize;
         if size > 0 {
-            let mut h = hashbrown::HashMap::with_capacity(size);
             let kv = read_u64_array(
                 r,
                 size.checked_mul(2).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "bucket hash is too large")
                 })?,
+                |_| Ok(()),
             )?;
+            let mut h = hashbrown::HashMap::new();
+            h.try_reserve(size)
+                .map_err(|e| io::Error::other(format!("{e:?}")))?;
             for pair in kv.chunks_exact(2) {
                 let key = pair[0];
                 let val = pair[1];
-                if key & 1 != 0 {
-                    h.insert(key, val);
-                    continue;
+                #[cfg(feature = "validateinput")]
+                if key & 1 == 0 {
+                    bucket_positions(&bucket.p, (val >> 32) as usize, (val as u32) as usize)?;
+                } else if !valid_position(&position_limits, val) {
+                    return Err(invalid_position());
                 }
                 h.insert(key, val);
             }
             bucket.h = Some(h);
         }
+        mi.buckets.try_reserve(1).map_err(io::Error::other)?;
+        mi.buckets.push(bucket);
     }
 
     // Packed sequence
     if !idx_flags.contains(IdxFlags::NO_SEQ) {
-        let n_words = (sum_len.div_ceil(8)) as usize;
+        let n_words = usize::try_from(sum_len.div_ceil(8)).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "packed reference is too large")
+        })?;
         mi.packed_seq = read_u32_array(r, n_words)?;
     }
 
     Ok(Some(mi))
+}
+
+fn read_u32(r: &mut impl Read) -> io::Result<u32> {
+    let mut bytes = [0; 4];
+    r.read_exact(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+#[cfg(feature = "validateinput")]
+#[inline]
+fn valid_position(limits: &[u64], position: u64) -> bool {
+    let rid = (position >> 32) as usize;
+    u64::from(position as u32) < limits.get(rid).copied().unwrap_or(0)
+}
+
+#[cfg(feature = "validateinput")]
+fn validate_positions(limits: &[u64], positions: &[u64]) -> io::Result<()> {
+    let valid = match limits {
+        // A nonzero reference ID sets a bit above this reference's limit.
+        // Checking the maximum also gives the compiler a vectorizable loop.
+        [limit] => positions
+            .iter()
+            .copied()
+            .max()
+            .map(|max| max < *limit)
+            .unwrap_or(true),
+        _ => positions
+            .iter()
+            .all(|&position| valid_position(limits, position)),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(invalid_position())
+    }
+}
+
+#[cfg(feature = "validateinput")]
+#[cold]
+fn invalid_position() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "index position is outside its reference sequence",
+    )
 }
 
 fn read_optional_extensions<R: BufRead>(r: &mut R, mi: &mut MmIdx) -> io::Result<()> {
@@ -366,11 +492,11 @@ fn read_jump_extension<R: Read>(r: &mut R, mi: &mut MmIdx) -> io::Result<()> {
     let mut n_buf = [0u8; 4];
     r.read_exact(&mut n_buf)?;
     let n_seq = u32::from_le_bytes(n_buf) as usize;
-    let mut jumps = Vec::with_capacity(n_seq);
+    let mut jumps = Vec::new();
     for _ in 0..n_seq {
         r.read_exact(&mut n_buf)?;
         let n_jump = u32::from_le_bytes(n_buf) as usize;
-        let mut seq_jumps = Vec::with_capacity(n_jump);
+        let mut seq_jumps = Vec::new();
         for _ in 0..n_jump {
             let mut off = [0u8; 4];
             let mut off2 = [0u8; 4];
@@ -382,6 +508,7 @@ fn read_jump_extension<R: Read>(r: &mut R, mi: &mut MmIdx) -> io::Result<()> {
             r.read_exact(&mut cnt)?;
             r.read_exact(&mut strand)?;
             r.read_exact(&mut flag)?;
+            seq_jumps.try_reserve(1).map_err(io::Error::other)?;
             seq_jumps.push(JumpEdge {
                 off: i32::from_le_bytes(off),
                 off2: i32::from_le_bytes(off2),
@@ -390,6 +517,7 @@ fn read_jump_extension<R: Read>(r: &mut R, mi: &mut MmIdx) -> io::Result<()> {
                 flag: u16::from_le_bytes(flag),
             });
         }
+        jumps.try_reserve(1).map_err(io::Error::other)?;
         jumps.push(seq_jumps);
     }
     mi.jump_db = Some(JumpDb { jumps });
@@ -415,6 +543,74 @@ pub fn is_idx_file(path: &str) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_index_returns_an_error() {
+        let mut bytes = MM_IDX_MAGIC.to_vec();
+        for field in [10, 15, u32::MAX, 0, IdxFlags::NO_SEQ.bits() as u32] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        let error = idx_load(&mut bytes.as_slice()).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        let error = idx_load(&mut &MM_IDX_MAGIC[..2]).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(idx_load(&mut &[][..]).unwrap().is_none());
+    }
+
+    #[test]
+    fn hash_entry_validation_is_optional() {
+        let mut bytes = MM_IDX_MAGIC.to_vec();
+        for field in [1, 1, 0, 0, IdxFlags::NO_SEQ.bits() as u32, 0, 1] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        for (key, value) in [(0u64, 2u64), (1, 0)] {
+            let mut index = bytes.clone();
+            index.extend_from_slice(&key.to_le_bytes());
+            index.extend_from_slice(&value.to_le_bytes());
+            let result = idx_load(&mut index.as_slice());
+            if cfg!(feature = "validateinput") {
+                assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
+            } else {
+                assert!(result.unwrap().is_some());
+            }
+        }
+    }
+
+    #[cfg(all(feature = "validateinput", target_endian = "little"))]
+    #[test]
+    fn invalid_multi_hit_position_is_reported_before_reading_the_next_chunk() {
+        let mut bytes = MM_IDX_MAGIC.to_vec();
+        let count = (ARRAY_READ_BYTES / 8 + 1) as u32;
+        for field in [1, 1, 0, 0, IdxFlags::NO_SEQ.bits() as u32, count] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        // There are no reference sequences, so the first chunk is already
+        // invalid. The declared second chunk is absent.
+        bytes.resize(bytes.len() + ARRAY_READ_BYTES, 0);
+        let error = idx_load(&mut bytes.as_slice()).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(feature = "validateinput")]
+    #[test]
+    fn single_reference_positions_distinguish_the_strand_bit_from_the_reference_id() {
+        let mut bytes = MM_IDX_MAGIC.to_vec();
+        for field in [1, 1, 0, 1, IdxFlags::NO_SEQ.bits() as u32] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        bytes.push(0); // No sequence name.
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        let position = bytes.len();
+        bytes.extend_from_slice(&u64::from(u32::MAX).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // No hash entries.
+        assert!(idx_load(&mut bytes.as_slice()).unwrap().is_some());
+
+        bytes[position..position + 8].copy_from_slice(&(1u64 << 32).to_le_bytes());
+        let error = idx_load(&mut bytes.as_slice()).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn test_dump_load_roundtrip() {
@@ -460,7 +656,7 @@ mod tests {
             is_alt: false,
         });
         let minier = 0x123u64;
-        let pos = 42u64;
+        let pos = 12u64;
         mi.buckets[0].add(crate::types::Mm128::new((minier << 8) | 1, pos));
         mi.buckets[0].post_process(0);
         assert!(mi.buckets[0].p.is_empty());

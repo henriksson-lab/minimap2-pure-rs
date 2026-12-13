@@ -1,6 +1,10 @@
 use crate::seq::SEQ_NT4_TABLE;
 use crate::types::Mm128;
 
+pub(crate) fn valid_sketch_parameters(w: i32, k: i32) -> bool {
+    (1..256).contains(&w) && (1..=28).contains(&k)
+}
+
 /// Invertible hash function for k-mers. Matches hash64() from sketch.c.
 #[inline]
 fn hash64(mut key: u64, mask: u64) -> u64 {

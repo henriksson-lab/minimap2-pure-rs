@@ -421,7 +421,7 @@ pub fn map_query(mi: &MmIdx, opt: &MapOpt, qname: &str, qseq: &[u8]) -> MapResul
 /// * `mi` - minimap2 index
 /// * `opt` - mapping parameters; `pe_ori` controls per-segment orientation
 /// * `qname` - shared query name for all segments (after `/1`/`/2` stripping)
-/// * `qseqs` - per-segment query sequences (ASCII); empty input yields empty output
+/// * `qseqs` - per-segment query sequences (ASCII); empty segments have no alignments
 pub fn map_frag_queries(mi: &MmIdx, opt: &MapOpt, qname: &str, qseqs: &[&[u8]]) -> Vec<MapResult> {
     let n_segs = qseqs.len();
     if n_segs == 0 {
@@ -782,6 +782,9 @@ fn collect_fragment_minimizers(
     let mut mv = Vec::with_capacity(cap);
     let mut sum = 0i32;
     for (seg_id, seq) in qseqs.iter().enumerate() {
+        if seq.is_empty() {
+            continue;
+        }
         let start = mv.len();
         mm_sketch(
             seq,
@@ -1420,6 +1423,22 @@ mod tests {
         let query = b"NNNNNNNNNNNNNNNN";
         let result = map_query(&mi, &opt, "query1", query);
         assert!(result.regs.is_empty());
+    }
+
+    #[test]
+    fn test_map_fragment_with_empty_segment() {
+        let (mi, opt) = make_test_data();
+        let query = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT";
+        for (segments, mapped_id) in [([&b""[..], &query[..]], 1), ([&query[..], &b""[..]], 0)] {
+            let results = map_frag_queries(&mi, &opt, "pair", &segments);
+            assert_eq!(results.len(), 2);
+            assert!(results[1 - mapped_id].regs.is_empty());
+            assert!(!results[mapped_id].regs.is_empty());
+            assert!(results[mapped_id]
+                .regs
+                .iter()
+                .all(|reg| reg.rid == 0 && reg.seg_id as usize == mapped_id));
+        }
     }
 
     #[test]

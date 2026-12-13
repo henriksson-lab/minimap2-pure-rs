@@ -446,8 +446,8 @@ pub fn check_opt(io: &IdxOpt, mo: &MapOpt) -> Result<(), String> {
     if mo.split_prefix.is_some() && mo.flag.intersects(MapFlags::OUT_CS | MapFlags::OUT_MD) {
         return Err("--cs or --MD doesn't work with --split-prefix".into());
     }
-    if io.k <= 0 || io.w <= 0 {
-        return Err("-k and -w must be positive".into());
+    if !crate::sketch::valid_sketch_parameters(i32::from(io.w), i32::from(io.k)) {
+        return Err("-k must be in 1..=28 and -w must be in 1..=255".into());
     }
     if mo.flag.contains(MapFlags::CIGAR) && io.flag.contains(IdxFlags::NO_SEQ) {
         return Err("CIGAR/SAM/cs/MD output requires target sequences in the index".into());
@@ -464,10 +464,12 @@ pub fn check_opt(io: &IdxOpt, mo: &MapOpt) -> Result<(), String> {
     if mo.e <= 0 || mo.q <= 0 {
         return Err("-O and -E must be positive".into());
     }
-    if (mo.q != mo.q2 || mo.e != mo.e2) && !(mo.e > mo.e2 && mo.q + mo.e < mo.q2 + mo.e2) {
+    let gap1 = i64::from(mo.q) + i64::from(mo.e);
+    let gap2 = i64::from(mo.q2) + i64::from(mo.e2);
+    if (mo.q != mo.q2 || mo.e != mo.e2) && !(mo.e > mo.e2 && gap1 < gap2) {
         return Err("dual gap penalties violating E1>E2 and O1+E1<O2+E2".into());
     }
-    if (mo.q + mo.e) + (mo.q2 + mo.e2) > 127 {
+    if gap1 + gap2 > 127 {
         return Err("scoring system violating ({-O}+{-E})+({-O2}+{-E2}) <= 127".into());
     }
     if mo.sc_ambi < 0 || mo.sc_ambi >= mo.b {
@@ -584,6 +586,21 @@ mod tests {
         let io = IdxOpt::default();
         let mo = MapOpt::default();
         assert!(check_opt(&io, &mo).is_ok());
+    }
+
+    #[test]
+    fn extreme_index_and_gap_parameters_return_errors() {
+        let mut io = IdxOpt::default();
+        io.k = 29;
+        assert!(check_opt(&io, &MapOpt::default()).is_err());
+        io.k = 15;
+        io.w = 256;
+        assert!(check_opt(&io, &MapOpt::default()).is_err());
+
+        let mut mo = MapOpt::default();
+        mo.q = i32::MAX;
+        mo.e = i32::MAX;
+        assert!(check_opt(&IdxOpt::default(), &mo).is_err());
     }
 
     #[test]

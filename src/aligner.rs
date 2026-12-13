@@ -185,6 +185,9 @@ impl AlignerBuilder {
             .ok_or_else(|| "Empty reference".to_string())?
         };
 
+        if self.cigar && idx.flag.contains(crate::flags::IdxFlags::NO_SEQ) {
+            return Err("CIGAR output requires target sequences in the index".into());
+        }
         options::mapopt_update(&mut self.map_opt, &idx);
 
         Ok(Aligner {

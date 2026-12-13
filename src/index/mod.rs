@@ -6,7 +6,7 @@ pub mod split;
 use crate::bseq::{BseqFile, BseqRecord};
 use crate::flags::IdxFlags;
 use crate::seq::{packed, SEQ_NT4_TABLE};
-use crate::sketch::mm_sketch;
+use crate::sketch::{mm_sketch, valid_sketch_parameters};
 use crate::sort::ksmall_u32;
 use crate::types::{IdxSeq, Mm128};
 use bucket::IdxBucket;
@@ -53,20 +53,52 @@ impl MmIdx {
         for _ in 0..n_buckets {
             buckets.push(IdxBucket::new());
         }
+        let mut index = Self::empty(w, k, b, flag);
+        index.buckets = buckets;
+        index
+    }
+
+    fn empty(w: i32, k: i32, bucket_bits: i32, flag: IdxFlags) -> Self {
         Self {
             w,
             k,
-            bucket_bits: b,
+            bucket_bits,
             flag,
             seqs: Vec::new(),
             packed_seq: Vec::new(),
-            buckets,
+            buckets: Vec::new(),
             n_alt: 0,
             index_part: 0,
             name_map: None,
             junc_db: None,
             jump_db: None,
         }
+    }
+
+    fn try_for_build(w: i32, k: i32, bucket_bits: i32, flag: IdxFlags) -> std::io::Result<Self> {
+        if !valid_sketch_parameters(w, k) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "minimizer window must be in 1..=255 and k-mer size in 1..=28",
+            ));
+        }
+        let b = bucket_bits.min(2 * k);
+        let count = u32::try_from(b)
+            .ok()
+            .and_then(|b| 1usize.checked_shl(b))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid index bucket bits",
+                )
+            })?;
+        let mut index = Self::empty(w, k, b, flag);
+        index
+            .buckets
+            .try_reserve_exact(count)
+            .map_err(std::io::Error::other)?;
+        index.buckets.resize_with(count, IdxBucket::new);
+        Ok(index)
     }
 
     /// Look up positions for a minimizer. Matches mm_idx_get().
@@ -96,16 +128,11 @@ impl MmIdx {
             return -1;
         }
         let en = en.min(self.seqs[rid as usize].len);
-        let offset = self.seqs[rid as usize].offset;
-        let n = (en - st) as usize;
-        if n > buf.len() {
+        let Some(n) = en.checked_sub(st).map(|n| n as usize) else {
             return -1;
-        }
-        for i in st..en {
-            buf[(i - st) as usize] =
-                packed::seq4_get(&self.packed_seq, (offset + i as u64) as usize);
-        }
-        n as i32
+        };
+        let offset = self.seqs[rid as usize].offset;
+        self.copy_packed_bases(offset, st, n, buf, false)
     }
 
     /// Get a reverse-complement subsequence. Matches mm_idx_getseq_rev().
@@ -121,17 +148,49 @@ impl MmIdx {
         }
         let s = &self.seqs[rid as usize];
         let en = en.min(s.len);
-        let n = (en - st) as usize;
-        if n > buf.len() {
+        let Some(n) = en.checked_sub(st).map(|n| n as usize) else {
+            return -1;
+        };
+        self.copy_packed_bases(s.offset, s.len - en, n, buf, true)
+    }
+
+    fn copy_packed_bases(
+        &self,
+        offset: u64,
+        start: u32,
+        n: usize,
+        buf: &mut [u8],
+        rev: bool,
+    ) -> i32 {
+        if n == 0 {
+            return 0;
+        }
+        let Ok(len) = i32::try_from(n) else {
+            return -1;
+        };
+        let Some(start) = offset
+            .checked_add(u64::from(start))
+            .and_then(|p| usize::try_from(p).ok())
+        else {
+            return -1;
+        };
+        let Some(last) = start.checked_add(n - 1) else {
+            return -1;
+        };
+        if n > buf.len() || last / 8 >= self.packed_seq.len() {
             return -1;
         }
-        let st1 = s.offset + (s.len - en) as u64;
-        let en1 = s.offset + (s.len - st) as u64;
-        for i in st1..en1 {
-            let c = packed::seq4_get(&self.packed_seq, i as usize);
-            buf[(en1 - i - 1) as usize] = if c < 4 { 3 - c } else { c };
+        if rev {
+            for (dst, i) in buf[..n].iter_mut().zip((start..=last).rev()) {
+                let c = packed::seq4_get(&self.packed_seq, i);
+                *dst = if c < 4 { 3 - c } else { c };
+            }
+        } else {
+            for (dst, i) in buf[..n].iter_mut().zip(start..=last) {
+                *dst = packed::seq4_get(&self.packed_seq, i);
+            }
         }
-        n as i32
+        len
     }
 
     /// Get a subsequence, forward or reverse complement. Matches mm_idx_getseq2().
@@ -307,7 +366,7 @@ impl MmIdx {
         if fp.is_eof() {
             return Ok(None);
         }
-        let mut mi = MmIdx::new(w, k, bucket_bits as i32, flag);
+        let mut mi = Self::try_for_build(w, k, i32::from(bucket_bits), flag)?;
         let is_hpc = flag.contains(IdxFlags::HPC);
         let store_seq = !flag.contains(IdxFlags::NO_SEQ);
         let store_name = !flag.contains(IdxFlags::NO_NAME);
@@ -339,7 +398,7 @@ impl MmIdx {
 
         let buckets = &mut mi.buckets;
         let read_result: std::io::Result<()> = thread::scope(|s| {
-            s.spawn(move || {
+            let sketch_worker = thread::Builder::new().spawn_scoped(s, move || {
                 while let Ok(batch) = rx_sketch.recv() {
                     let mut minis: Vec<Mm128> = Vec::new();
                     for (i, rec) in batch.records.iter().enumerate() {
@@ -352,62 +411,81 @@ impl MmIdx {
                         break;
                     }
                 }
-            });
+            })?;
 
-            s.spawn(move || {
+            let dispatch_worker = match thread::Builder::new().spawn_scoped(s, move || {
                 while let Ok(minis) = rx_dispatch.recv() {
                     for m in &minis {
                         let bi = ((m.x >> 8) & bucket_mask) as usize;
                         buckets[bi].add(*m);
                     }
                 }
-            });
-
-            loop {
-                if sum_len > batch_size {
-                    break;
+            }) {
+                Ok(worker) => worker,
+                Err(error) => {
+                    drop(tx_sketch);
+                    let _ = sketch_worker.join();
+                    return Err(error);
                 }
-                let records = fp.read_batch(effective_batch, false)?;
-                if records.is_empty() {
-                    break;
-                }
+            };
 
-                let base_rid = mi.seqs.len() as u32;
-
-                for rec in &records {
-                    let seq_entry = IdxSeq {
-                        name: if store_name {
-                            rec.name.clone()
-                        } else {
-                            String::new()
-                        },
-                        offset: sum_len,
-                        len: rec.l_seq as u32,
-                        is_alt: false,
-                    };
-
-                    if store_seq {
-                        let needed = ((sum_len + rec.l_seq as u64).div_ceil(8)) as usize;
-                        if mi.packed_seq.len() < needed {
-                            mi.packed_seq.resize(needed, 0);
-                        }
-                        for (j, &b) in rec.seq.iter().enumerate() {
-                            let c = SEQ_NT4_TABLE[b as usize];
-                            packed::seq4_set(&mut mi.packed_seq, (sum_len + j as u64) as usize, c);
-                        }
+            let read_status = (|| -> std::io::Result<()> {
+                loop {
+                    if sum_len > batch_size {
+                        break;
+                    }
+                    let records = fp.read_batch(effective_batch, false)?;
+                    if records.is_empty() {
+                        break;
                     }
 
-                    sum_len += rec.l_seq as u64;
-                    mi.seqs.push(seq_entry);
-                }
+                    let base_rid = mi.seqs.len() as u32;
 
-                if tx_sketch.send(SketchBatch { records, base_rid }).is_err() {
-                    break;
+                    for rec in &records {
+                        let seq_entry = IdxSeq {
+                            name: if store_name {
+                                rec.name.clone()
+                            } else {
+                                String::new()
+                            },
+                            offset: sum_len,
+                            len: rec.l_seq as u32,
+                            is_alt: false,
+                        };
+
+                        if store_seq {
+                            let needed = ((sum_len + rec.l_seq as u64).div_ceil(8)) as usize;
+                            if mi.packed_seq.len() < needed {
+                                mi.packed_seq.resize(needed, 0);
+                            }
+                            for (j, &b) in rec.seq.iter().enumerate() {
+                                let c = SEQ_NT4_TABLE[b as usize];
+                                packed::seq4_set(
+                                    &mut mi.packed_seq,
+                                    (sum_len + j as u64) as usize,
+                                    c,
+                                );
+                            }
+                        }
+
+                        sum_len += rec.l_seq as u64;
+                        mi.seqs.push(seq_entry);
+                    }
+
+                    if tx_sketch.send(SketchBatch { records, base_rid }).is_err() {
+                        return Err(std::io::Error::other("index sketch worker stopped"));
+                    }
                 }
-            }
+                Ok(())
+            })();
 
             drop(tx_sketch);
-            Ok(())
+            let sketch_status = sketch_worker.join();
+            let dispatch_status = dispatch_worker.join();
+            if sketch_status.is_err() || dispatch_status.is_err() {
+                return Err(std::io::Error::other("index worker panicked"));
+            }
+            read_status
         });
         read_result?;
 
@@ -445,7 +523,7 @@ impl MmIdx {
             sum_len += rec.l_seq as u64;
             records.push(rec);
             if sum_len > batch_size && !records.is_empty() {
-                let mut part = Self::build_from_records(w, k, bucket_bits, flag, &records);
+                let mut part = Self::build_from_records(w, k, bucket_bits, flag, &records)?;
                 part.index_part = parts.len() as i32;
                 parts.push(part);
                 records.clear();
@@ -453,7 +531,7 @@ impl MmIdx {
             }
         }
         if !records.is_empty() {
-            let mut part = Self::build_from_records(w, k, bucket_bits, flag, &records);
+            let mut part = Self::build_from_records(w, k, bucket_bits, flag, &records)?;
             part.index_part = parts.len() as i32;
             parts.push(part);
         }
@@ -467,8 +545,8 @@ impl MmIdx {
         bucket_bits: i16,
         flag: IdxFlags,
         records: &[BseqRecord],
-    ) -> Self {
-        let mut mi = MmIdx::new(w, k, bucket_bits as i32, flag);
+    ) -> std::io::Result<Self> {
+        let mut mi = Self::try_for_build(w, k, i32::from(bucket_bits), flag)?;
         let is_hpc = flag.contains(IdxFlags::HPC);
         let store_seq = !flag.contains(IdxFlags::NO_SEQ);
         let store_name = !flag.contains(IdxFlags::NO_NAME);
@@ -516,7 +594,7 @@ impl MmIdx {
         }
         mi.add_minimizers(&all_minimizers);
         mi.post_process();
-        mi
+        Ok(mi)
     }
 
     /// Build an index from in-memory sequences. Matches mm_idx_str().
@@ -536,7 +614,7 @@ impl MmIdx {
         seqs: &[&[u8]],
         names: Option<&[&str]>,
     ) -> Option<Self> {
-        if seqs.is_empty() {
+        if seqs.is_empty() || names.is_some_and(|names| names.len() < seqs.len()) {
             return None;
         }
         let mut flag = IdxFlags::empty();
@@ -549,7 +627,7 @@ impl MmIdx {
         let bb = if bucket_bits < 0 { 14 } else { bucket_bits };
 
         let sum_len: u64 = seqs.iter().map(|s| s.len() as u64).sum();
-        let mut mi = MmIdx::new(w, k, bb, flag);
+        let mut mi = Self::try_for_build(w, k, bb, flag).ok()?;
         mi.packed_seq = vec![0u32; (sum_len.div_ceil(8)) as usize];
 
         let mut offset: u64 = 0;
@@ -635,6 +713,21 @@ impl MmIdx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_index_builder_arguments_and_reference_ranges() {
+        let seqs = [b"ACGTACGT" as &[u8]];
+        assert!(MmIdx::build_from_str(5, 5, false, 10, &seqs, Some(&[])).is_none());
+        assert!(MmIdx::build_from_str(256, 5, false, 10, &seqs, None).is_none());
+
+        let mut mi = MmIdx::build_from_str(5, 5, false, 10, &seqs, None).unwrap();
+        let mut buf = [0; 8];
+        assert_eq!(mi.getseq(0, 4, 3, &mut buf), -1);
+        assert_eq!(mi.getseq_rev(0, 4, 3, &mut buf), -1);
+        mi.packed_seq.clear();
+        assert_eq!(mi.getseq(0, 0, 4, &mut buf), -1);
+        assert_eq!(mi.getseq_rev(0, 0, 4, &mut buf), -1);
+    }
 
     #[test]
     fn test_build_from_str() {

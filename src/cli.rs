@@ -455,7 +455,8 @@ fn check_cpu_features() -> bool {
 }
 
 /// Run the command-line interface using the provided argv-style iterator and
-/// return a Unix-style exit code (0 on success, 1 on failure).
+/// return an exit code (0 for success, help or version, 1 for runtime
+/// errors, 2 for invalid arguments).
 ///
 /// # Parameters
 /// * `args_in` - the program arguments (including `argv[0]`), each convertible to `OsString`
@@ -474,20 +475,22 @@ where
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    let cli = Cli::parse_from(argv);
+    let cli = match Cli::try_parse_from(argv) {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            return err.exit_code();
+        }
+    };
 
     // Initialize options
     let mut io = IdxOpt::default();
     let mut mo = MapOpt::default();
 
     // Apply preset first
-    if let Some(ref preset) = cli.preset {
-        if let Err(e) = options::set_opt(Some(preset), &mut io, &mut mo) {
-            eprintln!("[ERROR] unknown preset: {}", e);
-            return 1;
-        }
-    } else {
-        options::set_opt(None, &mut io, &mut mo).unwrap();
+    if let Err(e) = options::set_opt(cli.preset.as_deref(), &mut io, &mut mo) {
+        eprintln!("[ERROR] unknown preset: {}", e);
+        return 1;
     }
 
     let old_best_n = mo.best_n;
@@ -529,8 +532,13 @@ where
                     return 1;
                 }
             };
-            unsafe {
-                libc_dup2(file.as_raw_fd(), 1);
+            if unsafe { libc_dup2(file.as_raw_fd(), 1) } < 0 {
+                eprintln!(
+                    "[ERROR] failed to redirect output to {}: {}",
+                    path,
+                    std::io::Error::last_os_error()
+                );
+                return 1;
             }
         }
     }
@@ -556,11 +564,14 @@ where
     let mut split_parts: Option<Vec<MmIdx>> = None;
     let mut mi = if is_idx {
         eprintln!("[M::main] loading index from {}", cli.target);
-        let mut f = std::fs::File::open(&cli.target).unwrap();
-        match index::io::idx_load(&mut f) {
+        match std::fs::File::open(&cli.target).and_then(|mut f| index::io::idx_load(&mut f)) {
             Ok(Some(mi)) => mi,
-            _ => {
+            Ok(None) => {
                 eprintln!("[ERROR] failed to load index");
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("[ERROR] failed to load index {}: {}", cli.target, e);
                 return 1;
             }
         }

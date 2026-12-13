@@ -93,6 +93,10 @@ minimap2-pure-rs -d ref.mmi ref.fa
 minimap2-pure-rs ref.mmi query.fq
 ```
 
+Build with `cargo build --release --features validateinput` to check sketch
+parameters, minimizer positions, and bucket references when loading `.mmi`
+files. These extra checks run during loading. The default build skips them.
+
 When `--alt` is provided while dumping an index, Rust-written `.mmi` files
 persist ALT contig flags and restore them when loaded by this crate.
 

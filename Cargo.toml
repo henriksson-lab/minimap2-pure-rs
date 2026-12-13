@@ -1,6 +1,6 @@
 [package]
 name = "minimap2-pure-rs"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2021"
 description = "Pure Rust reimplementation of minimap2 sequence aligner"
 license = "MIT"
@@ -53,6 +53,8 @@ tracehash-rs = { version = "0.2.0", optional = true, default-features = false, f
 
 [features]
 default = []
+# Check reference positions and hash-entry ranges while loading MMI indexes.
+validateinput = []
 # Cross-language input/output hash tracing for parity debugging vs C minimap2.
 # Enable on both sides:
 #   cargo build --release --features tracehash           # hash-only
