@@ -8,6 +8,7 @@ import difflib
 import shlex
 import subprocess
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -58,18 +59,29 @@ def resolve_args(args: list[str]) -> list[str]:
     return resolved
 
 
-def run(program: Path, args: list[str]) -> list[str]:
-    proc = subprocess.run(
+def run(program: Path, args: list[str], reference: Sequence[str] = ()) -> list[str]:
+    # Keep both outputs available for a full diff without creating a Python
+    # object for every row. End each block at a line boundary.
+    blocks = []
+    with subprocess.Popen(
         [str(program), *resolve_args(args)],
         cwd=ROOT,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
-        check=False,
-    )
+    ) as proc:
+        assert proc.stdout is not None
+        while block := proc.stdout.read(1024 * 1024):
+            if not block.endswith("\n"):
+                block += proc.stdout.readline()
+            i = len(blocks)
+            # Share identical blocks with the first run.
+            if i < len(reference) and block == reference[i]:
+                block = reference[i]
+            blocks.append(block)
     if proc.returncode != 0:
         raise RuntimeError(f"{program} {' '.join(args)} exited {proc.returncode}")
-    return [line for line in proc.stdout.splitlines() if line]
+    return blocks
 
 
 def selected_tags(fields: list[str], wanted: tuple[str, ...]) -> list[str]:
@@ -127,9 +139,25 @@ def normalize(lines: list[str], mode: str) -> list[str]:
     raise AssertionError(mode)
 
 
+def normalize_blocks(blocks: list[str], mode: str) -> list[str]:
+    return normalize([line for block in blocks for line in block.splitlines() if line], mode)
+
+
 def check_case(case: Case, c_bin: Path, rust_bin: Path, diff_limit: int) -> bool:
-    c_lines = normalize(run(c_bin, case.args), case.mode)
-    rust_lines = normalize(run(rust_bin, case.args), case.mode)
+    c_blocks = run(c_bin, case.args)
+    rust_blocks = run(rust_bin, case.args, c_blocks)
+    # Identical blocks need no normalization. If the blocks don't line up,
+    # fall back to whole-output normalization for sorting and diff context.
+    if len(c_blocks) == len(rust_blocks) and all(
+        a == b or normalize_blocks([a], case.mode) == normalize_blocks([b], case.mode)
+        for a, b in zip(c_blocks, rust_blocks)
+    ):
+        print(f"ok\t{case.category}\t{case.name}")
+        return True
+    c_lines = normalize_blocks(c_blocks, case.mode)
+    del c_blocks
+    rust_lines = normalize_blocks(rust_blocks, case.mode)
+    del rust_blocks
     if c_lines == rust_lines:
         print(f"ok\t{case.category}\t{case.name}")
         return True
