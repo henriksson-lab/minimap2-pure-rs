@@ -455,7 +455,8 @@ fn check_cpu_features() -> bool {
 }
 
 /// Run the command-line interface using the provided argv-style iterator and
-/// return a Unix-style exit code (0 on success, 1 on failure).
+/// return the exit code (0 for success, help or version, 1 for runtime
+/// errors, 2 for invalid arguments).
 ///
 /// # Parameters
 /// * `args_in` - the program arguments (including `argv[0]`), each convertible to `OsString`
@@ -474,7 +475,14 @@ where
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    let cli = Cli::parse_from(argv);
+    let cli = match Cli::try_parse_from(argv) {
+        Ok(cli) => cli,
+        Err(err) => {
+            // Let the caller decide whether to exit after help or a parse error.
+            let _ = err.print();
+            return err.exit_code();
+        }
+    };
 
     // Initialize options
     let mut io = IdxOpt::default();
