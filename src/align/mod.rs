@@ -3100,11 +3100,15 @@ mod tests {
             false,
             crate::flags::MapFlags::empty(),
         );
-        let non_generic = align_pair(
+        // The scalar path always reads the supplied matrix. Give the
+        // control a uniform mismatch penalty on every architecture.
+        let mut simple = Vec::new();
+        gen_simple_mat(5, &mut simple, opt.a, opt.b, opt.sc_ambi);
+        let control = align_pair(
             &query,
             &target,
             5,
-            &mat,
+            &simple,
             opt.q as i8,
             opt.e as i8,
             -1,
@@ -3113,7 +3117,10 @@ mod tests {
             KswFlags::EXTZ_ONLY,
         );
 
-        assert!(generic.score > non_generic.score);
+        // Extension-only runs report the best score in max. The scalar
+        // path leaves score unset. The best prefixes score 2 - 1 + 2 and 2.
+        assert_eq!(generic.max, 3);
+        assert_eq!(control.max, 2);
     }
 
     #[test]

@@ -33,3 +33,6 @@ jobs:
 
       - name: Build
         run: cargo build --all-targets
+
+      - name: Test
+        run: cargo test --locked --no-fail-fast
