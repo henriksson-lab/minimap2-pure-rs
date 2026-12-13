@@ -65,7 +65,6 @@ tracehash = ["dep:tracehash-rs"]
 tracehash-deep = ["tracehash", "tracehash-rs/deep"]
 
 [dev-dependencies]
-criterion = "0.8"
 tempfile = "3"
 
 [profile.dev]
