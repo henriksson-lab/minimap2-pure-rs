@@ -1,3 +1,6 @@
+mod checked;
+pub use checked::{try_map_frag_queries, try_map_query, CheckedMapper};
+
 use crate::align;
 use crate::chain;
 use crate::esterr;
@@ -94,6 +97,9 @@ fn should_rechain_repetitive_short_read(opt: &MapOpt, rep_len: i32) -> bool {
 ///
 /// Equivalent to `mm_map_frag_core()` for a single segment: sketch → seed →
 /// chain → align → MAPQ. Returns raw regions plus the repeat-length estimate.
+///
+/// Requires a consistent index, options and lengths that fit the signed
+/// coordinates. See [`try_map_query`] for callers editing index fields.
 ///
 /// # Parameters
 /// * `mi` - minimap2 index built by `MmIdx::build_from_file` / `build_from_str`
@@ -416,6 +422,9 @@ pub fn map_query(mi: &MmIdx, opt: &MapOpt, qname: &str, qseq: &[u8]) -> MapResul
 /// Mirrors the multi-segment branch of C minimap2's `mm_map_frag_core()`:
 /// segment minimizers are chained together first, then split back into
 /// per-segment chains for alignment and pairing.
+///
+/// Requires a consistent index and options, at most [`crate::types::MM_MAX_SEG`]
+/// segments and a combined length that fits in i32. See [`try_map_frag_queries`].
 ///
 /// # Parameters
 /// * `mi` - minimap2 index
