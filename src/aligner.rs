@@ -66,12 +66,30 @@ impl Aligner {
 
     /// Format the result of `map_named` as one PAF line per mapping region.
     ///
+    /// The regions must refer to this index and query and obey the
+    /// [record invariants](crate::format::validate_record). Use [`Self::try_format_paf`]
+    /// if a result or its index has been modified.
+    ///
     /// # Parameters
     /// * `name` - query name (PAF column 1)
     /// * `seq` - query sequence (used to derive query length and, with `OUT_CG`, CIGAR context)
     /// * `result` - the `MapResult` returned by `map_named`
     pub fn format_paf(&self, name: &str, seq: &[u8], result: &map::MapResult) -> Vec<String> {
         map::format_paf(&self.idx, &self.map_opt, name, seq, result)
+    }
+
+    /// Check every region before formatting the result, including optional tag data.
+    pub fn try_format_paf(
+        &self,
+        name: &str,
+        seq: &[u8],
+        result: &map::MapResult,
+    ) -> Result<Vec<String>, crate::format::FormatError> {
+        let qlen = crate::format::query_length(seq)?;
+        for r in &result.regs {
+            crate::format::validate_record(&self.idx, r, qlen, self.map_opt.flag)?;
+        }
+        Ok(self.format_paf(name, seq, result))
     }
 
     /// Return the number of reference sequences in the index.
@@ -83,16 +101,32 @@ impl Aligner {
     ///
     /// # Parameters
     /// * `rid` - reference id (0..n_seq); matches `AlignReg::rid`
+    ///
+    /// # Panics
+    /// Panics if `rid >= self.n_seq()`. See [`Self::try_seq_name`].
     pub fn seq_name(&self, rid: usize) -> &str {
         &self.idx.seqs[rid].name
+    }
+
+    /// Return the name, or `None` if the index has no such reference.
+    pub fn try_seq_name(&self, rid: usize) -> Option<&str> {
+        self.idx.seqs.get(rid).map(|seq| seq.name.as_str())
     }
 
     /// Look up a reference sequence length (in bases) by its target id.
     ///
     /// # Parameters
     /// * `rid` - reference id (0..n_seq)
+    ///
+    /// # Panics
+    /// Panics if `rid >= self.n_seq()`. See [`Self::try_seq_len`].
     pub fn seq_len(&self, rid: usize) -> u32 {
         self.idx.seqs[rid].len
+    }
+
+    /// Return the length, or `None` if the index has no such reference.
+    pub fn try_seq_len(&self, rid: usize) -> Option<u32> {
+        self.idx.seqs.get(rid).map(|seq| seq.len)
     }
 }
 
