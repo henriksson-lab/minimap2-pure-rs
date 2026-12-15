@@ -16,6 +16,16 @@ use std::time::{Duration, Instant};
 
 const PAF_CHUNK_FRAGMENTS: usize = 64;
 
+fn open_query(path: &str, opt: &MapOpt) -> io::Result<BseqFile> {
+    let mut fp = BseqFile::open(path)?;
+    fp.set_strict_fastq(opt.flag.contains(MapFlags::STRICT_FASTQ));
+    Ok(fp)
+}
+
+fn stdout_writer() -> BufWriter<io::StdoutLock<'static>> {
+    BufWriter::with_capacity(1 << 20, io::stdout().lock())
+}
+
 fn mapping_thread_pool(n_threads: usize) -> io::Result<rayon::ThreadPool> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(n_threads)
@@ -42,7 +52,7 @@ fn add_rg_tag(line: &mut String, rg_id: Option<&str>) {
 }
 
 fn warn_unequal_pair_files() {
-    eprintln!(
+    diagnostic!(
         "[W::mm_bseq_read_frag2]\x1b[1;31m query files have different number of records; extra records skipped.\x1b[0m"
     );
 }
@@ -144,9 +154,17 @@ fn read_multi_file_fragment_batch(
 /// * `path` - path to the query file (`-` reads stdin)
 /// * `n_threads` - size of the rayon worker pool used per batch
 pub fn map_file_paf(mi: &MmIdx, opt: &MapOpt, path: &str, n_threads: usize) -> io::Result<()> {
-    let mut fp = BseqFile::open(path)?;
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    map_file_paf_to(mi, opt, path, n_threads, &mut stdout_writer())
+}
+
+pub(crate) fn map_file_paf_to(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    path: &str,
+    n_threads: usize,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let mut fp = open_query(path, opt)?;
 
     // Set up rayon thread pool
     let pool = mapping_thread_pool(n_threads)?;
@@ -204,9 +222,18 @@ pub fn map_file_paf_split(
     path: &str,
     n_threads: usize,
 ) -> io::Result<()> {
-    let mut fp = BseqFile::open(path)?;
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    map_file_paf_split_to(mi, parts, opt, path, n_threads, &mut stdout_writer())
+}
+
+pub(crate) fn map_file_paf_split_to(
+    mi: &MmIdx,
+    parts: &[MmIdx],
+    opt: &MapOpt,
+    path: &str,
+    n_threads: usize,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let mut fp = open_query(path, opt)?;
     let part_opts = prepare_part_opts(parts, opt);
     let rid_shifts = rid_shifts(parts);
 
@@ -262,15 +289,15 @@ pub fn map_file_sam(
     rg: Option<&str>,
     args: &[String],
 ) -> io::Result<()> {
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
-
-    // Write SAM header
-    let hdr = sam::write_sam_hdr(mi, rg, args);
-    writeln!(out, "{}", hdr)?;
-    map_file_sam_records(mi, opt, path, n_threads, rg, &mut out)?;
-    out.flush()?;
-    Ok(())
+    map_file_sam_to(
+        mi,
+        opt,
+        path,
+        n_threads,
+        rg,
+        Some(args),
+        &mut stdout_writer(),
+    )
 }
 
 pub fn map_file_sam_no_hdr(
@@ -280,21 +307,22 @@ pub fn map_file_sam_no_hdr(
     n_threads: usize,
     rg: Option<&str>,
 ) -> io::Result<()> {
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
-    map_file_sam_records(mi, opt, path, n_threads, rg, &mut out)?;
-    out.flush()
+    map_file_sam_to(mi, opt, path, n_threads, rg, None, &mut stdout_writer())
 }
 
-fn map_file_sam_records<W: Write>(
+pub(crate) fn map_file_sam_to(
     mi: &MmIdx,
     opt: &MapOpt,
     path: &str,
     n_threads: usize,
     rg: Option<&str>,
-    out: &mut W,
+    args: Option<&[String]>,
+    out: &mut dyn Write,
 ) -> io::Result<()> {
-    let mut fp = BseqFile::open(path)?;
+    if let Some(args) = args {
+        writeln!(out, "{}", sam::write_sam_hdr(mi, rg, args))?;
+    }
+    let mut fp = open_query(path, opt)?;
     let rg_id = rg.and_then(sam::read_group_id);
 
     let pool = mapping_thread_pool(n_threads)?;
@@ -367,7 +395,7 @@ fn map_file_sam_records<W: Write>(
             }
         }
     }
-    Ok(())
+    out.flush()
 }
 
 /// Map a FASTA/FASTQ file against a split multi-part index and write SAM.
@@ -389,9 +417,29 @@ pub fn map_file_sam_split(
     rg: Option<&str>,
     args: &[String],
 ) -> io::Result<()> {
-    let mut fp = BseqFile::open(path)?;
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    map_file_sam_split_to(
+        mi,
+        parts,
+        opt,
+        path,
+        n_threads,
+        rg,
+        args,
+        &mut stdout_writer(),
+    )
+}
+
+pub(crate) fn map_file_sam_split_to(
+    mi: &MmIdx,
+    parts: &[MmIdx],
+    opt: &MapOpt,
+    path: &str,
+    n_threads: usize,
+    rg: Option<&str>,
+    args: &[String],
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let mut fp = open_query(path, opt)?;
     let hdr = sam::write_sam_hdr(mi, rg, args);
     writeln!(out, "{}", hdr)?;
     let rg_id = rg.and_then(sam::read_group_id);
@@ -480,7 +528,7 @@ pub fn write_split_single_part_records(
 ) -> io::Result<()> {
     let mut part_opt = opt.clone();
     options::mapopt_update(&mut part_opt, mi);
-    let mut fp = BseqFile::open(path)?;
+    let mut fp = open_query(path, opt)?;
     let mut out = OpenOptions::new()
         .append(true)
         .open(split::split_tmp_path(prefix, part_idx))?;
@@ -513,7 +561,7 @@ pub fn write_split_single_part_records(
     out.flush()
 }
 
-pub fn map_file_single_split_disk(
+pub(crate) fn map_file_single_split_disk_to(
     mi: &MmIdx,
     prefix: &str,
     n_parts: usize,
@@ -522,6 +570,7 @@ pub fn map_file_single_split_disk(
     n_threads: usize,
     rg: Option<&str>,
     args: &[String],
+    out: &mut dyn Write,
 ) -> io::Result<()> {
     let headers = split::read_split_headers(prefix, n_parts)?;
     let mut readers = Vec::with_capacity(n_parts);
@@ -539,9 +588,7 @@ pub fn map_file_single_split_disk(
     }
     let idx_k = headers.first().map(|h| h.k as i32).unwrap_or(mi.k);
 
-    let mut fp = BseqFile::open(path)?;
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    let mut fp = open_query(path, opt)?;
     let rg_id = rg.and_then(sam::read_group_id);
     if opt.flag.contains(MapFlags::OUT_SAM) {
         let hdr = sam::write_sam_hdr(mi, rg, args);
@@ -599,6 +646,29 @@ pub fn map_file_single_split_disk(
         }
     }
     out.flush()
+}
+
+pub fn map_file_single_split_disk(
+    mi: &MmIdx,
+    prefix: &str,
+    n_parts: usize,
+    opt: &MapOpt,
+    path: &str,
+    n_threads: usize,
+    rg: Option<&str>,
+    args: &[String],
+) -> io::Result<()> {
+    map_file_single_split_disk_to(
+        mi,
+        prefix,
+        n_parts,
+        opt,
+        path,
+        n_threads,
+        rg,
+        args,
+        &mut stdout_writer(),
+    )
 }
 
 struct Fragment {
@@ -669,10 +739,18 @@ fn read_fragment_batch(
 /// * `path` - path to the query file (must have grouped records by name)
 /// * `n_threads` - rayon thread-pool size
 pub fn map_file_frag_paf(mi: &MmIdx, opt: &MapOpt, path: &str, n_threads: usize) -> io::Result<()> {
-    let mut fp = BseqFile::open(path)?;
+    map_file_frag_paf_to(mi, opt, path, n_threads, &mut stdout_writer())
+}
+
+pub(crate) fn map_file_frag_paf_to(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    path: &str,
+    n_threads: usize,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let mut fp = open_query(path, opt)?;
     let mut pending = None;
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
     let phase_timing = std::env::var_os("MM2RS_PHASE_TIMING").is_some();
     let mut read_time = Duration::ZERO;
     let mut map_time = Duration::ZERO;
@@ -718,7 +796,7 @@ pub fn map_file_frag_paf(mi: &MmIdx, opt: &MapOpt, path: &str, n_threads: usize)
     if phase_timing {
         write_time += start.elapsed();
         let total = read_time + map_time + write_time;
-        eprintln!(
+        diagnostic!(
             "[M::mm2rs_phase] frag_paf batches={} fragments={} read={:.3}s map={:.3}s write={:.3}s total_measured={:.3}s",
             n_batches,
             n_fragments,
@@ -737,12 +815,20 @@ pub fn map_files_frag_paf(
     paths: &[String],
     n_threads: usize,
 ) -> io::Result<()> {
+    map_files_frag_paf_to(mi, opt, paths, n_threads, &mut stdout_writer())
+}
+
+pub(crate) fn map_files_frag_paf_to(
+    mi: &MmIdx,
+    opt: &MapOpt,
+    paths: &[String],
+    n_threads: usize,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     let mut fps = paths
         .iter()
-        .map(|path| BseqFile::open(path))
+        .map(|path| open_query(path, opt))
         .collect::<io::Result<Vec<_>>>()?;
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
     let phase_timing = std::env::var_os("MM2RS_PHASE_TIMING").is_some();
     let mut read_time = Duration::ZERO;
     let mut map_time = Duration::ZERO;
@@ -788,7 +874,7 @@ pub fn map_files_frag_paf(
     if phase_timing {
         write_time += start.elapsed();
         let total = read_time + map_time + write_time;
-        eprintln!(
+        diagnostic!(
             "[M::mm2rs_phase] multi_file_frag_paf batches={} fragments={} read={:.3}s map={:.3}s write={:.3}s total_measured={:.3}s",
             n_batches,
             n_fragments,
@@ -816,10 +902,19 @@ pub fn map_file_frag_paf_split(
     path: &str,
     n_threads: usize,
 ) -> io::Result<()> {
-    let mut fp = BseqFile::open(path)?;
+    map_file_frag_paf_split_to(mi, parts, opt, path, n_threads, &mut stdout_writer())
+}
+
+pub(crate) fn map_file_frag_paf_split_to(
+    mi: &MmIdx,
+    parts: &[MmIdx],
+    opt: &MapOpt,
+    path: &str,
+    n_threads: usize,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let mut fp = open_query(path, opt)?;
     let mut pending = None;
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
     let part_opts = prepare_part_opts(parts, opt);
     let shifts = rid_shifts(parts);
 
@@ -852,12 +947,21 @@ pub fn map_files_frag_paf_split(
     paths: &[String],
     n_threads: usize,
 ) -> io::Result<()> {
+    map_files_frag_paf_split_to(mi, parts, opt, paths, n_threads, &mut stdout_writer())
+}
+
+pub(crate) fn map_files_frag_paf_split_to(
+    mi: &MmIdx,
+    parts: &[MmIdx],
+    opt: &MapOpt,
+    paths: &[String],
+    n_threads: usize,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     let mut fps = paths
         .iter()
-        .map(|path| BseqFile::open(path))
+        .map(|path| open_query(path, opt))
         .collect::<io::Result<Vec<_>>>()?;
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
     let part_opts = prepare_part_opts(parts, opt);
     let shifts = rid_shifts(parts);
 
@@ -900,13 +1004,15 @@ pub fn map_file_frag_sam(
     rg: Option<&str>,
     args: &[String],
 ) -> io::Result<()> {
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
-
-    let hdr = sam::write_sam_hdr(mi, rg, args);
-    writeln!(out, "{}", hdr)?;
-    map_file_frag_sam_records(mi, opt, path, n_threads, rg, &mut out)?;
-    out.flush()
+    map_file_frag_sam_to(
+        mi,
+        opt,
+        path,
+        n_threads,
+        rg,
+        Some(args),
+        &mut stdout_writer(),
+    )
 }
 
 pub fn map_files_frag_sam(
@@ -917,13 +1023,15 @@ pub fn map_files_frag_sam(
     rg: Option<&str>,
     args: &[String],
 ) -> io::Result<()> {
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
-
-    let hdr = sam::write_sam_hdr(mi, rg, args);
-    writeln!(out, "{}", hdr)?;
-    map_files_frag_sam_records(mi, opt, paths, n_threads, rg, &mut out)?;
-    out.flush()
+    map_files_frag_sam_to(
+        mi,
+        opt,
+        paths,
+        n_threads,
+        rg,
+        Some(args),
+        &mut stdout_writer(),
+    )
 }
 
 pub fn map_file_frag_sam_no_hdr(
@@ -933,21 +1041,22 @@ pub fn map_file_frag_sam_no_hdr(
     n_threads: usize,
     rg: Option<&str>,
 ) -> io::Result<()> {
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
-    map_file_frag_sam_records(mi, opt, path, n_threads, rg, &mut out)?;
-    out.flush()
+    map_file_frag_sam_to(mi, opt, path, n_threads, rg, None, &mut stdout_writer())
 }
 
-fn map_file_frag_sam_records<W: Write>(
+pub(crate) fn map_file_frag_sam_to(
     mi: &MmIdx,
     opt: &MapOpt,
     path: &str,
     n_threads: usize,
     rg: Option<&str>,
-    out: &mut W,
+    args: Option<&[String]>,
+    out: &mut dyn Write,
 ) -> io::Result<()> {
-    let mut fp = BseqFile::open(path)?;
+    if let Some(args) = args {
+        writeln!(out, "{}", sam::write_sam_hdr(mi, rg, args))?;
+    }
+    let mut fp = open_query(path, opt)?;
     let mut pending = None;
     let rg_id = rg.and_then(sam::read_group_id);
 
@@ -971,7 +1080,7 @@ fn map_file_frag_sam_records<W: Write>(
             }
         }
     }
-    Ok(())
+    out.flush()
 }
 
 pub fn map_files_frag_sam_no_hdr(
@@ -981,23 +1090,24 @@ pub fn map_files_frag_sam_no_hdr(
     n_threads: usize,
     rg: Option<&str>,
 ) -> io::Result<()> {
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
-    map_files_frag_sam_records(mi, opt, paths, n_threads, rg, &mut out)?;
-    out.flush()
+    map_files_frag_sam_to(mi, opt, paths, n_threads, rg, None, &mut stdout_writer())
 }
 
-fn map_files_frag_sam_records<W: Write>(
+pub(crate) fn map_files_frag_sam_to(
     mi: &MmIdx,
     opt: &MapOpt,
     paths: &[String],
     n_threads: usize,
     rg: Option<&str>,
-    out: &mut W,
+    args: Option<&[String]>,
+    out: &mut dyn Write,
 ) -> io::Result<()> {
+    if let Some(args) = args {
+        writeln!(out, "{}", sam::write_sam_hdr(mi, rg, args))?;
+    }
     let mut fps = paths
         .iter()
-        .map(|path| BseqFile::open(path))
+        .map(|path| open_query(path, opt))
         .collect::<io::Result<Vec<_>>>()?;
     let rg_id = rg.and_then(sam::read_group_id);
 
@@ -1021,7 +1131,7 @@ fn map_files_frag_sam_records<W: Write>(
             }
         }
     }
-    Ok(())
+    out.flush()
 }
 
 /// Map a fragment-grouped FASTA/FASTQ file against a split multi-part index and write SAM.
@@ -1043,10 +1153,30 @@ pub fn map_file_frag_sam_split(
     rg: Option<&str>,
     args: &[String],
 ) -> io::Result<()> {
-    let mut fp = BseqFile::open(path)?;
+    map_file_frag_sam_split_to(
+        mi,
+        parts,
+        opt,
+        path,
+        n_threads,
+        rg,
+        args,
+        &mut stdout_writer(),
+    )
+}
+
+pub(crate) fn map_file_frag_sam_split_to(
+    mi: &MmIdx,
+    parts: &[MmIdx],
+    opt: &MapOpt,
+    path: &str,
+    n_threads: usize,
+    rg: Option<&str>,
+    args: &[String],
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let mut fp = open_query(path, opt)?;
     let mut pending = None;
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
 
     let hdr = sam::write_sam_hdr(mi, rg, args);
     writeln!(out, "{}", hdr)?;
@@ -1094,12 +1224,32 @@ pub fn map_files_frag_sam_split(
     rg: Option<&str>,
     args: &[String],
 ) -> io::Result<()> {
+    map_files_frag_sam_split_to(
+        mi,
+        parts,
+        opt,
+        paths,
+        n_threads,
+        rg,
+        args,
+        &mut stdout_writer(),
+    )
+}
+
+pub(crate) fn map_files_frag_sam_split_to(
+    mi: &MmIdx,
+    parts: &[MmIdx],
+    opt: &MapOpt,
+    paths: &[String],
+    n_threads: usize,
+    rg: Option<&str>,
+    args: &[String],
+    out: &mut dyn Write,
+) -> io::Result<()> {
     let mut fps = paths
         .iter()
-        .map(|path| BseqFile::open(path))
+        .map(|path| open_query(path, opt))
         .collect::<io::Result<Vec<_>>>()?;
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
 
     let hdr = sam::write_sam_hdr(mi, rg, args);
     writeln!(out, "{}", hdr)?;
@@ -1547,7 +1697,7 @@ pub fn map_file_interleaved_pe_sam(
     rg: Option<&str>,
     args: &[String],
 ) -> io::Result<()> {
-    let mut fp = BseqFile::open(path)?;
+    let mut fp = open_query(path, opt)?;
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
 
@@ -1661,7 +1811,7 @@ pub fn map_file_interleaved_pe_sam_split(
     rg: Option<&str>,
     args: &[String],
 ) -> io::Result<()> {
-    let mut fp = BseqFile::open(path)?;
+    let mut fp = open_query(path, opt)?;
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
 
@@ -1826,8 +1976,8 @@ fn map_file_pe_sam_records<W: Write>(
     rg: Option<&str>,
     out: &mut W,
 ) -> io::Result<()> {
-    let mut fp1 = BseqFile::open(path1)?;
-    let mut fp2 = BseqFile::open(path2)?;
+    let mut fp1 = open_query(path1, opt)?;
+    let mut fp2 = open_query(path2, opt)?;
     let rg_id = rg.and_then(sam::read_group_id);
 
     let pool = mapping_thread_pool(n_threads)?;
@@ -1918,8 +2068,8 @@ pub fn map_file_pe_sam_split(
     rg: Option<&str>,
     args: &[String],
 ) -> io::Result<()> {
-    let mut fp1 = BseqFile::open(path1)?;
-    let mut fp2 = BseqFile::open(path2)?;
+    let mut fp1 = open_query(path1, opt)?;
+    let mut fp2 = open_query(path2, opt)?;
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
 
@@ -2426,8 +2576,8 @@ pub fn map_file_pe_paf(
         return map_file_pe_paf_pipelined(mi, opt, path1, path2, n_threads);
     }
 
-    let mut fp1 = BseqFile::open(path1)?;
-    let mut fp2 = BseqFile::open(path2)?;
+    let mut fp1 = open_query(path1, opt)?;
+    let mut fp2 = open_query(path2, opt)?;
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
     let phase_timing = std::env::var_os("MM2RS_PHASE_TIMING").is_some();
@@ -2481,7 +2631,7 @@ pub fn map_file_pe_paf(
     if phase_timing {
         write_time += start.elapsed();
         let total = read_time + map_time + write_time;
-        eprintln!(
+        diagnostic!(
             "[M::mm2rs_phase] paired_paf batches={} pairs={} read={:.3}s map={:.3}s write={:.3}s total_measured={:.3}s",
             n_batches,
             n_pairs,
@@ -2532,8 +2682,8 @@ fn map_file_pe_paf_pipelined(
 
         let reader =
             std::thread::Builder::new().spawn_scoped(scope, move || -> io::Result<()> {
-                let mut fp1 = BseqFile::open(path1)?;
-                let mut fp2 = BseqFile::open(path2)?;
+                let mut fp1 = open_query(path1, opt)?;
+                let mut fp2 = open_query(path2, opt)?;
                 loop {
                     let pairs =
                         read_two_file_pair_batch(&mut fp1, &mut fp2, opt.mini_batch_size, false)?;
@@ -2661,8 +2811,8 @@ pub fn map_file_pe_paf_split(
     path2: &str,
     n_threads: usize,
 ) -> io::Result<()> {
-    let mut fp1 = BseqFile::open(path1)?;
-    let mut fp2 = BseqFile::open(path2)?;
+    let mut fp1 = open_query(path1, opt)?;
+    let mut fp2 = open_query(path2, opt)?;
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
 
@@ -2754,7 +2904,7 @@ pub fn map_file_interleaved_pe_paf_split(
     path: &str,
     n_threads: usize,
 ) -> io::Result<()> {
-    let mut fp = BseqFile::open(path)?;
+    let mut fp = open_query(path, opt)?;
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
 
@@ -2891,6 +3041,18 @@ mod tests {
     use crate::flags::CigarOp;
     use crate::types::{AlignExtra, AlignReg, Cigar};
     use std::io::Write as IoWrite;
+
+    #[test]
+    fn strict_fastq_propagates_from_paired_reader_thread() {
+        let mi = MmIdx::new(5, 5, 4, crate::flags::IdxFlags::empty());
+        let mut opt = MapOpt::default();
+        opt.flag |= MapFlags::STRICT_FASTQ;
+        let mut malformed = tempfile::NamedTempFile::new().unwrap();
+        writeln!(malformed, "@bad\nXX\n+\n!").unwrap();
+        let path = malformed.path().to_str().unwrap();
+        let err = map_file_pe_paf_pipelined(&mi, &opt, path, path, 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn test_two_file_pair_batch_warns_and_skips_extra_record_shape() {

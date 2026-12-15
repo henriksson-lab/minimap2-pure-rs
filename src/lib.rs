@@ -40,6 +40,14 @@
 //! - [`options::set_opt`] — configure presets
 //! - [`pipeline`] — multi-threaded file mapping
 
+// Diagnostics are best effort. A closed stderr must not abort a library caller.
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 pub mod align;
 pub mod aligner;
 pub mod bseq;

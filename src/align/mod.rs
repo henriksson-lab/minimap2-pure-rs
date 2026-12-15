@@ -62,7 +62,7 @@ pub fn report_align_profile() {
     let zdrop_retry_ns = ALIGN_PROFILE_ZDROP_RETRY_NS.load(Ordering::Relaxed);
     let do_align_calls = ALIGN_PROFILE_DO_ALIGN_CALLS.load(Ordering::Relaxed);
     let zdrop_retries = ALIGN_PROFILE_ZDROP_RETRIES.load(Ordering::Relaxed);
-    eprintln!(
+    diagnostic!(
         "[M::align_profile] do_align_calls={} do_align_total={:.3}s dp_total={:.3}s left_prep={:.3}s gap_prep={:.3}s right_prep={:.3}s zdrop_retry={:.3}s zdrop_retries={}",
         do_align_calls,
         do_align_ns as f64 / 1e9,

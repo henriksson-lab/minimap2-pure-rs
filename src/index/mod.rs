@@ -289,7 +289,7 @@ impl MmIdx {
         } else {
             0
         };
-        eprintln!(
+        diagnostic!(
             "[M::idx_stat] kmer size: {}; skip: {}; is_hpc: {}; #seq: {}",
             self.k,
             self.w,
@@ -297,7 +297,7 @@ impl MmIdx {
             self.seqs.len()
         );
         if n_keys > 0 {
-            eprintln!(
+            diagnostic!(
                 "[M::idx_stat] distinct minimizers: {} ({:.2}% are singletons); average occurrences: {:.3}; average spacing: {:.3}; total length: {}",
                 n_keys,
                 100.0 * n_singletons as f64 / n_keys as f64,
@@ -514,7 +514,17 @@ impl MmIdx {
         flag: IdxFlags,
         batch_size: u64,
     ) -> std::io::Result<Vec<Self>> {
-        let mut fp = BseqFile::open(path)?;
+        Self::build_parts_from_bseq(BseqFile::open(path)?, w, k, bucket_bits, flag, batch_size)
+    }
+
+    pub(crate) fn build_parts_from_bseq(
+        mut fp: BseqFile,
+        w: i32,
+        k: i32,
+        bucket_bits: i16,
+        flag: IdxFlags,
+        batch_size: u64,
+    ) -> std::io::Result<Vec<Self>> {
         let mut parts = Vec::new();
         let mut records = Vec::new();
         let mut sum_len = 0u64;
