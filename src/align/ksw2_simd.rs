@@ -6,9 +6,9 @@ use std::arch::x86_64::*;
 
 use std::cell::RefCell;
 
-use super::ksw2::KswResult;
 #[cfg(target_arch = "x86_64")]
 use super::ksw2::{push_cigar_fn, KSW_NEG_INF};
+use super::ksw2::{KswError, KswResult};
 use crate::flags::KswFlags;
 
 // Thread-local scratch buffers for KSW2 kernels.
@@ -2228,6 +2228,8 @@ unsafe fn extd2_sse41_only<const WITH_CIGAR: bool>(
 /// * `zdrop` - off-diagonal drop-off to stop extension (positive; `<0` to disable)
 /// * `end_bonus` - bonus added when extension reaches either end of the query
 /// * `flag` - `KSW_EZ_*` flags
+///
+/// Returns [`KswResult::default()`] on invalid input. See [`try_ksw_extd2_dispatch`].
 pub fn ksw_extd2_dispatch(
     query: &[u8],
     target: &[u8],
@@ -2242,11 +2244,38 @@ pub fn ksw_extd2_dispatch(
     end_bonus: i32,
     flag: KswFlags,
 ) -> KswResult {
+    try_ksw_extd2_dispatch(
+        query, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag,
+    )
+    .unwrap_or_default()
+}
+
+/// Checked version of [`ksw_extd2_dispatch`]. Returns [`KswError`] before
+/// entering a kernel if input dimensions, symbols or penalties are invalid.
+pub fn try_ksw_extd2_dispatch(
+    query: &[u8],
+    target: &[u8],
+    m: i8,
+    mat: &[i8],
+    q: i8,
+    e: i8,
+    q2: i8,
+    e2: i8,
+    w: i32,
+    zdrop: i32,
+    end_bonus: i32,
+    flag: KswFlags,
+) -> Result<KswResult, KswError> {
     #[cfg(target_arch = "x86_64")]
     {
+        super::ksw2::check_inputs(query, target, m, mat, 2)?;
+        if q < 0 || e < 0 || q2 < 0 || e2 < 0 {
+            return Err(KswError::Gap);
+        }
+        let w = w.min(query.len().max(target.len()) as i32);
         let with_cigar = !flag.contains(KswFlags::SCORE_ONLY);
         if has_sse41() {
-            return unsafe {
+            return Ok(unsafe {
                 if has_avx2() {
                     if with_cigar {
                         extd2_sse41_avx2::<true>(
@@ -2266,21 +2295,17 @@ pub fn ksw_extd2_dispatch(
                         query, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag,
                     )
                 }
-            };
+            });
         }
         if has_sse2() {
-            return unsafe {
+            return Ok(unsafe {
                 extd2_sse2(
                     query, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag,
                 )
-            };
+            });
         }
-        return crate::align::ksw2::ksw_extd2(
-            query, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag,
-        );
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    crate::align::ksw2::ksw_extd2(
+    super::ksw2::try_ksw_extd2(
         query, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag,
     )
 }
@@ -2300,7 +2325,7 @@ unsafe fn exts2_sse2(
     e: i8,
     q2: i8,
     noncan: i8,
-    w: i32,
+    _w: i32,
     zdrop: i32,
     end_bonus: i32,
     junc_bonus: i8,
@@ -2314,7 +2339,7 @@ unsafe fn exts2_sse2(
 
     // Early-exit checks mirroring C lines 73-74:
     // - m <= 1 || qlen <= 0 || tlen <= 0 || q2 <= q + e
-    if m <= 1 || qlen <= 0 || tlen <= 0 || q2 <= q + e {
+    if m <= 1 || qlen <= 0 || tlen <= 0 || i16::from(q2) <= i16::from(q) + i16::from(e) {
         return ez;
     }
     debug_assert!(
@@ -2372,10 +2397,10 @@ unsafe fn exts2_sse2(
     let with_cigar = !flag.contains(KswFlags::SCORE_ONLY);
     let approx_max = flag.contains(KswFlags::APPROX_MAX);
 
-    let _w = if w < 0 { qlen.max(tlen) } else { w };
     let tlen_ = ((tlen + 15) / 16) as usize;
-    let mut n_col_: usize = qlen.min(tlen) as usize;
-    n_col_ = ((n_col_.min((_w + 1) as usize) + 15) / 16) + 1;
+    // Splice rows span the whole anti-diagonal regardless of the caller's
+    // band. Allow one extra vector for the unaligned start of a row.
+    let n_col_ = (qlen.min(tlen) as usize).div_ceil(16) + 1;
 
     let bsz = tlen_ * 16 + 16;
     let row_width = n_col_ * 16;
@@ -3108,7 +3133,7 @@ unsafe fn exts2_sse41(
     e: i8,
     q2: i8,
     noncan: i8,
-    w: i32,
+    _w: i32,
     zdrop: i32,
     end_bonus: i32,
     junc_bonus: i8,
@@ -3120,7 +3145,7 @@ unsafe fn exts2_sse41(
     let tlen = target.len() as i32;
     let mut ez = KswResult::new();
 
-    if m <= 1 || qlen <= 0 || tlen <= 0 || q2 <= q + e {
+    if m <= 1 || qlen <= 0 || tlen <= 0 || i16::from(q2) <= i16::from(q) + i16::from(e) {
         return ez;
     }
     debug_assert!(
@@ -3154,10 +3179,10 @@ unsafe fn exts2_sse41(
     let with_cigar = !flag.contains(KswFlags::SCORE_ONLY);
     let approx_max = flag.contains(KswFlags::APPROX_MAX);
 
-    let _w = if w < 0 { qlen.max(tlen) } else { w };
     let tlen_ = ((tlen + 15) / 16) as usize;
-    let mut n_col_: usize = qlen.min(tlen) as usize;
-    n_col_ = ((n_col_.min((_w + 1) as usize) + 15) / 16) + 1;
+    // Splice rows span the whole anti-diagonal regardless of the caller's
+    // band. Allow one extra vector for the unaligned start of a row.
+    let n_col_ = (qlen.min(tlen) as usize).div_ceil(16) + 1;
 
     let bsz = tlen_ * 16 + 16;
     let row_width = n_col_ * 16;
@@ -3849,13 +3874,15 @@ unsafe fn exts2_sse41(
 /// * `e` - gap-extension penalty for ordinary indels
 /// * `q2` - gap-open penalty for the long-deletion (intron) state
 /// * `noncan` - non-canonical splice site penalty
-/// * `w` - band width; `<0` to disable banding
+/// * `w` - retained for compatibility. Rotated splice alignment is unbanded.
 /// * `zdrop` - off-diagonal drop-off to stop extension (positive; `<0` to disable)
 /// * `end_bonus` - bonus added when extension reaches either end of the query
 /// * `junc_bonus` - bonus added at annotated junction positions
 /// * `junc_pen` - penalty applied at non-junction positions when `junc` is set
 /// * `junc` - optional per-base junction annotation (donor/acceptor flags)
 /// * `flag` - `KSW_EZ_*` flags (including `SPLICE_FOR`/`SPLICE_REV`/`SPLICE_FLANK`)
+///
+/// Returns [`KswResult::default()`] on invalid input. See [`try_ksw_exts2_dispatch`].
 pub fn ksw_exts2_dispatch(
     query: &[u8],
     target: &[u8],
@@ -3873,31 +3900,54 @@ pub fn ksw_exts2_dispatch(
     junc: Option<&[u8]>,
     flag: KswFlags,
 ) -> KswResult {
+    try_ksw_exts2_dispatch(
+        query, target, m, mat, q, e, q2, noncan, w, zdrop, end_bonus, junc_bonus, junc_pen, junc,
+        flag,
+    )
+    .unwrap_or_default()
+}
+
+/// Checked version of [`ksw_exts2_dispatch`]. Returns [`KswError`] before
+/// entering a kernel if input dimensions, symbols or penalties are invalid.
+pub fn try_ksw_exts2_dispatch(
+    query: &[u8],
+    target: &[u8],
+    m: i8,
+    mat: &[i8],
+    q: i8,
+    e: i8,
+    q2: i8,
+    noncan: i8,
+    w: i32,
+    zdrop: i32,
+    end_bonus: i32,
+    junc_bonus: i8,
+    junc_pen: i8,
+    junc: Option<&[u8]>,
+    flag: KswFlags,
+) -> Result<KswResult, KswError> {
     #[cfg(target_arch = "x86_64")]
     {
+        super::ksw2::check_inputs(query, target, m, mat, 2)?;
+        super::ksw2::check_splice(q, e, q2, flag)?;
         if has_sse41() {
-            return unsafe {
+            return Ok(unsafe {
                 exts2_sse41(
                     query, target, m, mat, q, e, q2, noncan, w, zdrop, end_bonus, junc_bonus,
                     junc_pen, junc, flag,
                 )
-            };
+            });
         }
         if has_sse2() {
-            return unsafe {
+            return Ok(unsafe {
                 exts2_sse2(
                     query, target, m, mat, q, e, q2, noncan, w, zdrop, end_bonus, junc_bonus,
                     junc_pen, junc, flag,
                 )
-            };
+            });
         }
-        return crate::align::ksw2::ksw_exts2_rot(
-            query, target, m, mat, q, e, q2, noncan, w, zdrop, end_bonus, junc_bonus, junc_pen,
-            junc, flag,
-        );
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    crate::align::ksw2::ksw_exts2_rot(
+    super::ksw2::try_ksw_exts2_rot(
         query, target, m, mat, q, e, q2, noncan, w, zdrop, end_bonus, junc_bonus, junc_pen, junc,
         flag,
     )
@@ -3918,6 +3968,8 @@ pub fn ksw_exts2_dispatch(
 /// * `zdrop` - off-diagonal drop-off to stop extension (positive; `<0` to disable)
 /// * `end_bonus` - bonus added when extension reaches either end of the query
 /// * `flag` - `KSW_EZ_*` flags
+///
+/// Returns [`KswResult::default()`] on invalid input. See [`try_ksw_extz2_dispatch`].
 pub fn ksw_extz2_dispatch(
     query: &[u8],
     target: &[u8],
@@ -3930,12 +3982,35 @@ pub fn ksw_extz2_dispatch(
     end_bonus: i32,
     flag: KswFlags,
 ) -> KswResult {
+    try_ksw_extz2_dispatch(query, target, m, mat, q, e, w, zdrop, end_bonus, flag)
+        .unwrap_or_default()
+}
+
+/// Checked version of [`ksw_extz2_dispatch`]. Returns [`KswError`] before
+/// entering a kernel if input dimensions, symbols or penalties are invalid.
+pub fn try_ksw_extz2_dispatch(
+    query: &[u8],
+    target: &[u8],
+    m: i8,
+    mat: &[i8],
+    q: i8,
+    e: i8,
+    w: i32,
+    zdrop: i32,
+    end_bonus: i32,
+    flag: KswFlags,
+) -> Result<KswResult, KswError> {
     #[cfg(target_arch = "x86_64")]
     if has_sse2() {
+        super::ksw2::check_inputs(query, target, m, mat, 2)?;
+        if q < 0 || e < 0 {
+            return Err(KswError::Gap);
+        }
+        let w = w.min(query.len().max(target.len()) as i32);
         let ez = unsafe { extz2_sse2(query, target, m, mat, q, e, w, zdrop, end_bonus, flag) };
-        return ez;
+        return Ok(ez);
     }
-    super::ksw2::ksw_extz2(query, target, m, mat, q, e, w, zdrop, end_bonus, flag)
+    super::ksw2::try_ksw_extz2(query, target, m, mat, q, e, w, zdrop, end_bonus, flag)
 }
 
 #[cfg(test)]
