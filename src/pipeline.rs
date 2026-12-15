@@ -189,7 +189,7 @@ pub fn map_file_paf(mi: &MmIdx, opt: &MapOpt, path: &str, n_threads: usize) -> i
 /// Map a FASTA/FASTQ file against a split multi-part index and write PAF.
 ///
 /// Used when the reference is too large for a single index — each query is
-/// mapped against every part, then results are merged via `split::merge_*`.
+/// mapped against every part, then results are merged via `split::try_merge_split_query_records`.
 ///
 /// # Parameters
 /// * `mi` - merged-view index for output naming and lengths
@@ -208,7 +208,7 @@ pub fn map_file_paf_split(
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
     let part_opts = prepare_part_opts(parts, opt);
-    let rid_shifts = rid_shifts(parts);
+    let rid_shifts = rid_shifts(mi, parts)?;
 
     let pool = mapping_thread_pool(n_threads)?;
 
@@ -222,18 +222,18 @@ pub fn map_file_paf_split(
                 .par_iter()
                 .map(|rec| {
                     let result =
-                        map_split_query(parts, &part_opts, &rid_shifts, opt, &rec.name, &rec.seq);
-                    map::format_paf_with_comment(
+                        map_split_query(parts, &part_opts, &rid_shifts, opt, &rec.name, &rec.seq)?;
+                    Ok(map::format_paf_with_comment(
                         mi,
                         opt,
                         &rec.name,
                         &rec.seq,
                         Some(&rec.comment),
                         &result,
-                    )
+                    ))
                 })
-                .collect()
-        });
+                .collect::<io::Result<_>>()
+        })?;
         for lines in &results {
             for line in lines {
                 writeln!(out, "{}", line)?;
@@ -397,7 +397,7 @@ pub fn map_file_sam_split(
     let rg_id = rg.and_then(sam::read_group_id);
 
     let part_opts = prepare_part_opts(parts, opt);
-    let rid_shifts = rid_shifts(parts);
+    let rid_shifts = rid_shifts(mi, parts)?;
     let pool = mapping_thread_pool(n_threads)?;
 
     let with_qual = !opt.flag.contains(MapFlags::NO_QUAL);
@@ -411,7 +411,7 @@ pub fn map_file_sam_split(
                 .par_iter()
                 .map(|rec| {
                     let result =
-                        map_split_query(parts, &part_opts, &rid_shifts, opt, &rec.name, &rec.seq);
+                        map_split_query(parts, &part_opts, &rid_shifts, opt, &rec.name, &rec.seq)?;
                     let mut lines = Vec::new();
                     if opt.flag.contains(MapFlags::OUT_JUNC) {
                         for r in &result.regs {
@@ -457,10 +457,10 @@ pub fn map_file_sam_split(
                             lines.push(line);
                         }
                     }
-                    lines
+                    Ok(lines)
                 })
-                .collect()
-        });
+                .collect::<io::Result<_>>()
+        })?;
         for lines in &results {
             for line in lines {
                 writeln!(out, "{}", line)?;
@@ -497,15 +497,10 @@ pub fn write_split_single_part_records(
                 .par_iter()
                 .map(|rec| {
                     let result = map::map_query(mi, &part_opt, &rec.name, &rec.seq);
-                    SplitQueryRecord {
-                        n_reg: result.regs.len() as i32,
-                        rep_len: result.rep_len,
-                        frag_gap: result.frag_gap,
-                        regs: result.regs,
-                    }
+                    split_record(result, opt.flag.contains(MapFlags::CIGAR))
                 })
-                .collect()
-        });
+                .collect::<io::Result<_>>()
+        })?;
         for record in &records {
             split::write_split_query_record(&mut out, record, opt.flag.contains(MapFlags::CIGAR))?;
         }
@@ -523,21 +518,20 @@ pub fn map_file_single_split_disk(
     rg: Option<&str>,
     args: &[String],
 ) -> io::Result<()> {
-    let headers = split::read_split_headers(prefix, n_parts)?;
-    let mut readers = Vec::with_capacity(n_parts);
+    let mut readers = Vec::new();
     for part in 0..n_parts {
         let mut reader =
             std::io::BufReader::new(std::fs::File::open(split::split_tmp_path(prefix, part))?);
-        let _ = split::read_split_header(&mut reader)?;
-        readers.push(reader);
+        let header = split::read_split_header(&mut reader)?;
+        if i32::try_from(header.k).ok() != Some(mi.k) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "inconsistent split k-mer size",
+            ));
+        }
+        readers.push((reader, header.seqs.len()));
     }
-    let mut rid_shifts = Vec::with_capacity(headers.len());
-    let mut shift = 0u32;
-    for header in &headers {
-        rid_shifts.push(shift);
-        shift += header.seqs.len() as u32;
-    }
-    let idx_k = headers.first().map(|h| h.k as i32).unwrap_or(mi.k);
+    let rid_shifts = checked_rid_shifts(readers.iter().map(|&(_, count)| count), mi.seqs.len())?;
 
     let mut fp = BseqFile::open(path)?;
     let stdout = io::stdout();
@@ -557,24 +551,22 @@ pub fn map_file_single_split_disk(
         }
         for rec in &batch {
             let mut records = Vec::with_capacity(n_parts);
-            for reader in &mut readers {
-                records.push(split::read_split_query_record(
-                    reader,
-                    opt.flag.contains(MapFlags::CIGAR),
-                )?);
+            for (reader, count) in &mut readers {
+                let record =
+                    split::read_split_query_record(reader, opt.flag.contains(MapFlags::CIGAR))?;
+                if record
+                    .regs
+                    .iter()
+                    .any(|r| r.rid < 0 || r.rid as usize >= *count)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "reference ID outside split part",
+                    ));
+                }
+                records.push(record);
             }
-            let merged = split::merge_split_query_records(
-                &records,
-                &rid_shifts,
-                opt,
-                idx_k,
-                rec.l_seq as i32,
-            );
-            let result = map::MapResult {
-                regs: merged.regs,
-                rep_len: merged.rep_len,
-                frag_gap: merged.frag_gap,
-            };
+            let result = merge_split_results(&records, &rid_shifts, opt, mi.k, rec.l_seq)?;
             if opt.flag.contains(MapFlags::OUT_SAM) {
                 let mut lines = Vec::new();
                 format_single_sam_records(mi, opt, rec, &result, rg_id.as_deref(), &mut lines);
@@ -698,8 +690,8 @@ pub fn map_file_frag_paf(mi: &MmIdx, opt: &MapOpt, path: &str, n_threads: usize)
             batch
                 .par_iter()
                 .map(|frag| format_fragment_paf(mi, opt, None, frag))
-                .collect()
-        });
+                .collect::<io::Result<_>>()
+        })?;
         if phase_timing {
             map_time += start.elapsed();
         }
@@ -768,8 +760,8 @@ pub fn map_files_frag_paf(
             batch
                 .par_iter()
                 .map(|frag| format_fragment_paf(mi, opt, None, frag))
-                .collect()
-        });
+                .collect::<io::Result<_>>()
+        })?;
         if phase_timing {
             map_time += start.elapsed();
         }
@@ -821,7 +813,7 @@ pub fn map_file_frag_paf_split(
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
     let part_opts = prepare_part_opts(parts, opt);
-    let shifts = rid_shifts(parts);
+    let shifts = rid_shifts(mi, parts)?;
 
     let pool = mapping_thread_pool(n_threads)?;
 
@@ -834,8 +826,8 @@ pub fn map_file_frag_paf_split(
             batch
                 .par_iter()
                 .map(|frag| format_fragment_paf(mi, opt, Some((parts, &part_opts, &shifts)), frag))
-                .collect()
-        });
+                .collect::<io::Result<_>>()
+        })?;
         for lines in &results {
             for line in lines {
                 writeln!(out, "{}", line)?;
@@ -859,7 +851,7 @@ pub fn map_files_frag_paf_split(
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
     let part_opts = prepare_part_opts(parts, opt);
-    let shifts = rid_shifts(parts);
+    let shifts = rid_shifts(mi, parts)?;
 
     let pool = mapping_thread_pool(n_threads)?;
 
@@ -872,8 +864,8 @@ pub fn map_files_frag_paf_split(
             batch
                 .par_iter()
                 .map(|frag| format_fragment_paf(mi, opt, Some((parts, &part_opts, &shifts)), frag))
-                .collect()
-        });
+                .collect::<io::Result<_>>()
+        })?;
         for lines in &results {
             for line in lines {
                 writeln!(out, "{}", line)?;
@@ -963,8 +955,8 @@ fn map_file_frag_sam_records<W: Write>(
             batch
                 .par_iter()
                 .map(|frag| format_fragment_sam(mi, opt, None, frag, rg_id.as_deref()))
-                .collect()
-        });
+                .collect::<io::Result<_>>()
+        })?;
         for lines in &results {
             for line in lines {
                 writeln!(out, "{}", line)?;
@@ -1013,8 +1005,8 @@ fn map_files_frag_sam_records<W: Write>(
             batch
                 .par_iter()
                 .map(|frag| format_fragment_sam(mi, opt, None, frag, rg_id.as_deref()))
-                .collect()
-        });
+                .collect::<io::Result<_>>()
+        })?;
         for lines in &results {
             for line in lines {
                 writeln!(out, "{}", line)?;
@@ -1053,7 +1045,7 @@ pub fn map_file_frag_sam_split(
     let rg_id = rg.and_then(sam::read_group_id);
 
     let part_opts = prepare_part_opts(parts, opt);
-    let shifts = rid_shifts(parts);
+    let shifts = rid_shifts(mi, parts)?;
     let pool = mapping_thread_pool(n_threads)?;
 
     let with_qual = !opt.flag.contains(MapFlags::NO_QUAL);
@@ -1074,8 +1066,8 @@ pub fn map_file_frag_sam_split(
                         rg_id.as_deref(),
                     )
                 })
-                .collect()
-        });
+                .collect::<io::Result<_>>()
+        })?;
         for lines in &results {
             for line in lines {
                 writeln!(out, "{}", line)?;
@@ -1106,7 +1098,7 @@ pub fn map_files_frag_sam_split(
     let rg_id = rg.and_then(sam::read_group_id);
 
     let part_opts = prepare_part_opts(parts, opt);
-    let shifts = rid_shifts(parts);
+    let shifts = rid_shifts(mi, parts)?;
     let pool = mapping_thread_pool(n_threads)?;
 
     let with_qual = !opt.flag.contains(MapFlags::NO_QUAL);
@@ -1127,8 +1119,8 @@ pub fn map_files_frag_sam_split(
                         rg_id.as_deref(),
                     )
                 })
-                .collect()
-        });
+                .collect::<io::Result<_>>()
+        })?;
         for lines in &results {
             for line in lines {
                 writeln!(out, "{}", line)?;
@@ -1145,15 +1137,15 @@ fn map_fragment_results(
     opt: &MapOpt,
     split_refs: Option<SplitRefs<'_>>,
     frag: &Fragment,
-) -> Vec<map::MapResult> {
+) -> io::Result<Vec<map::MapResult>> {
     if frag.records.len() == 1 {
         let rec = &frag.records[0];
-        return vec![match split_refs {
+        return Ok(vec![match split_refs {
             Some((parts, part_opts, shifts)) => {
-                map_split_query(parts, part_opts, shifts, opt, &rec.name, &rec.seq)
+                map_split_query(parts, part_opts, shifts, opt, &rec.name, &rec.seq)?
             }
             None => map::map_query(mi, opt, &rec.name, &rec.seq),
-        }];
+        }]);
     }
 
     let mut oriented = Vec::with_capacity(frag.records.len());
@@ -1183,18 +1175,18 @@ fn map_fragment_results(
                 Some((parts, part_opts, shifts)) => {
                     map_split_query(parts, part_opts, shifts, opt, &rec.name, qseq)
                 }
-                None => map::map_query(mi, opt, &rec.name, qseq),
+                None => Ok(map::map_query(mi, opt, &rec.name, qseq)),
             })
-            .collect();
+            .collect::<io::Result<_>>()?;
         for (result, (rec, rev)) in results.iter_mut().zip(frag.records.iter().zip(revcomped)) {
             restore_pair_orientation(result, rec.l_seq as i32, rev);
         }
-        return results;
+        return Ok(results);
     }
     let qname = strip_pe_suffix(&frag.records[0].name);
     let mut results = match split_refs {
         Some((parts, part_opts, shifts)) => {
-            map_split_fragment_queries(parts, part_opts, shifts, opt, qname, &qseqs)
+            map_split_fragment_queries(parts, part_opts, shifts, opt, qname, &qseqs)?
         }
         None => map::map_frag_queries(mi, opt, qname, &qseqs),
     };
@@ -1213,7 +1205,7 @@ fn map_fragment_results(
     for (result, (rec, rev)) in results.iter_mut().zip(frag.records.iter().zip(revcomped)) {
         restore_pair_orientation(result, rec.l_seq as i32, rev);
     }
-    results
+    Ok(results)
 }
 
 fn map_pair_queries(
@@ -1239,8 +1231,8 @@ fn format_fragment_paf(
     opt: &MapOpt,
     split_refs: Option<SplitRefs<'_>>,
     frag: &Fragment,
-) -> Vec<String> {
-    let results = map_fragment_results(mi, opt, split_refs, frag);
+) -> io::Result<Vec<String>> {
+    let results = map_fragment_results(mi, opt, split_refs, frag)?;
     let n_seg = frag.records.len() as i32;
     let mut lines = Vec::new();
     for (seg_idx, (rec, result)) in frag.records.iter().zip(&results).enumerate() {
@@ -1255,7 +1247,7 @@ fn format_fragment_paf(
             seg_idx as i32,
         ));
     }
-    lines
+    Ok(lines)
 }
 
 fn format_fragment_sam(
@@ -1264,8 +1256,8 @@ fn format_fragment_sam(
     split_refs: Option<SplitRefs<'_>>,
     frag: &Fragment,
     rg_id: Option<&str>,
-) -> Vec<String> {
-    let results = map_fragment_results(mi, opt, split_refs, frag);
+) -> io::Result<Vec<String>> {
+    let results = map_fragment_results(mi, opt, split_refs, frag)?;
     let mut lines = Vec::new();
     if frag.records.len() == 2 {
         format_pe_sam_records(
@@ -1299,7 +1291,7 @@ fn format_fragment_sam(
             format_single_sam_records(mi, opt, rec, result, rg_id, &mut lines);
         }
     }
-    lines
+    Ok(lines)
 }
 
 fn format_multi_segment_sam_records(
@@ -1422,14 +1414,65 @@ fn prepare_part_opts(parts: &[MmIdx], opt: &MapOpt) -> Vec<MapOpt> {
         .collect()
 }
 
-fn rid_shifts(parts: &[MmIdx]) -> Vec<u32> {
-    let mut shifts = Vec::with_capacity(parts.len());
-    let mut shift = 0u32;
-    for part in parts {
-        shifts.push(shift);
-        shift += part.seqs.len() as u32;
+fn rid_shifts(mi: &MmIdx, parts: &[MmIdx]) -> io::Result<Vec<u32>> {
+    checked_rid_shifts(parts.iter().map(|p| p.seqs.len()), mi.seqs.len())
+}
+
+fn checked_rid_shifts(counts: impl Iterator<Item = usize>, n_refs: usize) -> io::Result<Vec<u32>> {
+    let mut offset = 0usize;
+    let shifts = counts
+        .map(|count| {
+            let start = offset;
+            offset = offset
+                .checked_add(count)
+                .filter(|&end| end <= n_refs && end <= i32::MAX as usize)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid split reference count")
+                })?;
+            Ok(start as u32)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    if offset != n_refs {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "split parts do not cover the merged index",
+        ));
     }
-    shifts
+    Ok(shifts)
+}
+
+// Keep the same fields as the on-disk record without a serialization round trip.
+fn split_record(mut result: map::MapResult, with_cigar: bool) -> io::Result<SplitQueryRecord> {
+    let n_reg = i32::try_from(result.regs.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "too many split regions"))?;
+    if !with_cigar {
+        for r in &mut result.regs {
+            r.extra = None;
+        }
+    }
+    Ok(SplitQueryRecord {
+        n_reg,
+        rep_len: result.rep_len,
+        frag_gap: result.frag_gap,
+        regs: result.regs,
+    })
+}
+
+fn merge_split_results(
+    records: &[SplitQueryRecord],
+    rid_shifts: &[u32],
+    opt: &MapOpt,
+    idx_k: i32,
+    qlen: usize,
+) -> io::Result<map::MapResult> {
+    let qlen = i32::try_from(qlen)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "split query too long"))?;
+    let merged = split::try_merge_split_query_records(records, rid_shifts, opt, idx_k, qlen)?;
+    Ok(map::MapResult {
+        regs: merged.regs,
+        rep_len: merged.rep_len,
+        frag_gap: merged.frag_gap,
+    })
 }
 
 fn map_split_query(
@@ -1439,33 +1482,17 @@ fn map_split_query(
     opt: &MapOpt,
     qname: &str,
     qseq: &[u8],
-) -> map::MapResult {
-    let records: Vec<SplitQueryRecord> = parts
+) -> io::Result<map::MapResult> {
+    let records = parts
         .iter()
         .zip(part_opts)
         .map(|(part, part_opt)| {
             let result = map::map_query(part, part_opt, qname, qseq);
-            let record = SplitQueryRecord {
-                n_reg: result.regs.len() as i32,
-                rep_len: result.rep_len,
-                frag_gap: result.frag_gap,
-                regs: result.regs,
-            };
-            let mut buf = Vec::new();
-            split::write_split_query_record(&mut buf, &record, opt.flag.contains(MapFlags::CIGAR))
-                .expect("in-memory split record write cannot fail");
-            split::read_split_query_record(&mut &buf[..], opt.flag.contains(MapFlags::CIGAR))
-                .expect("in-memory split record read cannot fail")
+            split_record(result, opt.flag.contains(MapFlags::CIGAR))
         })
-        .collect();
+        .collect::<io::Result<Vec<_>>>()?;
     let idx_k = parts.first().map(|part| part.k).unwrap_or(0);
-    let merged =
-        split::merge_split_query_records(&records, rid_shifts, opt, idx_k, qseq.len() as i32);
-    map::MapResult {
-        regs: merged.regs,
-        rep_len: merged.rep_len,
-        frag_gap: merged.frag_gap,
-    }
+    merge_split_results(&records, rid_shifts, opt, idx_k, qseq.len())
 }
 
 fn map_split_fragment_queries(
@@ -1475,7 +1502,7 @@ fn map_split_fragment_queries(
     opt: &MapOpt,
     qname: &str,
     qseqs: &[&[u8]],
-) -> Vec<map::MapResult> {
+) -> io::Result<Vec<map::MapResult>> {
     let n_segs = qseqs.len();
     let mut per_seg_records: Vec<Vec<SplitQueryRecord>> = (0..n_segs)
         .map(|_| Vec::with_capacity(parts.len()))
@@ -1489,40 +1516,21 @@ fn map_split_fragment_queries(
         } else {
             map::map_frag_queries(part, part_opt, qname, qseqs)
         };
-        for (seg, result) in frag_results.into_iter().enumerate() {
-            let record = SplitQueryRecord {
-                n_reg: result.regs.len() as i32,
-                rep_len: result.rep_len,
-                frag_gap: result.frag_gap,
-                regs: result.regs,
-            };
-            let mut buf = Vec::new();
-            split::write_split_query_record(&mut buf, &record, opt.flag.contains(MapFlags::CIGAR))
-                .expect("in-memory split record write cannot fail");
-            per_seg_records[seg].push(
-                split::read_split_query_record(&mut &buf[..], opt.flag.contains(MapFlags::CIGAR))
-                    .expect("in-memory split record read cannot fail"),
-            );
+        if frag_results.len() != n_segs {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "inconsistent split segment count",
+            ));
+        }
+        for (records, result) in per_seg_records.iter_mut().zip(frag_results) {
+            records.push(split_record(result, opt.flag.contains(MapFlags::CIGAR))?);
         }
     }
+    let idx_k = parts.first().map(|part| part.k).unwrap_or(0);
     per_seg_records
         .into_iter()
         .zip(qseqs)
-        .map(|(records, qseq)| {
-            let idx_k = parts.first().map(|part| part.k).unwrap_or(0);
-            let merged = split::merge_split_query_records(
-                &records,
-                rid_shifts,
-                opt,
-                idx_k,
-                qseq.len() as i32,
-            );
-            map::MapResult {
-                regs: merged.regs,
-                rep_len: merged.rep_len,
-                frag_gap: merged.frag_gap,
-            }
-        })
+        .map(|(records, qseq)| merge_split_results(&records, rid_shifts, opt, idx_k, qseq.len()))
         .collect()
 }
 
@@ -1670,7 +1678,7 @@ pub fn map_file_interleaved_pe_sam_split(
     let rg_id = rg.and_then(sam::read_group_id);
 
     let part_opts = prepare_part_opts(parts, opt);
-    let rid_shifts = rid_shifts(parts);
+    let rid_shifts = rid_shifts(mi, parts)?;
     let pool = mapping_thread_pool(n_threads)?;
 
     loop {
@@ -1708,7 +1716,7 @@ pub fn map_file_interleaved_pe_sam_split(
                         opt,
                         base_name,
                         &[seq1.as_ref(), seq2.as_ref()],
-                    );
+                    )?;
                     let mut res1 = frag_results.remove(0);
                     let mut res2 = frag_results.remove(0);
                     restore_pair_orientation(&mut res1, rec1.l_seq as i32, rev1);
@@ -1752,10 +1760,10 @@ pub fn map_file_interleaved_pe_sam_split(
                         rg_id.as_deref(),
                         &mut lines,
                     );
-                    lines
+                    Ok(lines)
                 })
-                .collect()
-        });
+                .collect::<io::Result<_>>()
+        })?;
 
         for lines in &results {
             for line in lines {
@@ -1928,7 +1936,7 @@ pub fn map_file_pe_sam_split(
     let rg_id = rg.and_then(sam::read_group_id);
 
     let part_opts = prepare_part_opts(parts, opt);
-    let rid_shifts = rid_shifts(parts);
+    let rid_shifts = rid_shifts(mi, parts)?;
     let pool = mapping_thread_pool(n_threads)?;
 
     loop {
@@ -1950,7 +1958,7 @@ pub fn map_file_pe_sam_split(
                         opt,
                         &rec1.name,
                         &[seq1.as_ref(), seq2.as_ref()],
-                    );
+                    )?;
                     let mut res1 = frag_results.remove(0);
                     let mut res2 = frag_results.remove(0);
                     restore_pair_orientation(&mut res1, rec1.l_seq as i32, rev1);
@@ -1988,10 +1996,10 @@ pub fn map_file_pe_sam_split(
                         rg_id.as_deref(),
                         &mut lines,
                     );
-                    lines
+                    Ok(lines)
                 })
-                .collect()
-        });
+                .collect::<io::Result<_>>()
+        })?;
 
         for lines in &results {
             for line in lines {
@@ -2667,7 +2675,7 @@ pub fn map_file_pe_paf_split(
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
 
     let part_opts = prepare_part_opts(parts, opt);
-    let rid_shifts = rid_shifts(parts);
+    let rid_shifts = rid_shifts(mi, parts)?;
     let pool = mapping_thread_pool(n_threads)?;
 
     loop {
@@ -2689,7 +2697,7 @@ pub fn map_file_pe_paf_split(
                         opt,
                         &rec1.name,
                         &[seq1.as_ref(), seq2.as_ref()],
-                    );
+                    )?;
                     let mut res1 = frag_results.remove(0);
                     let mut res2 = frag_results.remove(0);
                     restore_pair_orientation(&mut res1, rec1.l_seq as i32, rev1);
@@ -2723,10 +2731,10 @@ pub fn map_file_pe_paf_split(
                         Some(&rec2.comment),
                         &res2,
                     ));
-                    lines
+                    Ok(lines)
                 })
-                .collect()
-        });
+                .collect::<io::Result<_>>()
+        })?;
 
         for lines in &results {
             for line in lines {
@@ -2759,7 +2767,7 @@ pub fn map_file_interleaved_pe_paf_split(
     let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
 
     let part_opts = prepare_part_opts(parts, opt);
-    let rid_shifts = rid_shifts(parts);
+    let rid_shifts = rid_shifts(mi, parts)?;
     let pool = mapping_thread_pool(n_threads)?;
 
     loop {
@@ -2797,7 +2805,7 @@ pub fn map_file_interleaved_pe_paf_split(
                         opt,
                         base_name,
                         &[seq1.as_ref(), seq2.as_ref()],
-                    );
+                    )?;
                     let mut res1 = frag_results.remove(0);
                     let mut res2 = frag_results.remove(0);
                     restore_pair_orientation(&mut res1, rec1.l_seq as i32, rev1);
@@ -2831,10 +2839,10 @@ pub fn map_file_interleaved_pe_paf_split(
                         Some(&rec2.comment),
                         &res2,
                     ));
-                    lines
+                    Ok(lines)
                 })
-                .collect()
-        });
+                .collect::<io::Result<_>>()
+        })?;
 
         for lines in &results {
             for line in lines {
@@ -3053,6 +3061,66 @@ mod tests {
     }
 
     #[test]
+    fn split_reference_offsets_stay_in_the_merged_index() {
+        let shifts = checked_rid_shifts([2, 0, 3].into_iter(), 5).unwrap();
+        assert_eq!(shifts, [0, 2, 2]);
+        assert!(checked_rid_shifts([2, 1].into_iter(), 4).is_err());
+        assert!(checked_rid_shifts([].into_iter(), 1).is_err());
+        assert!(checked_rid_shifts([2, 3].into_iter(), 4).is_err());
+        assert!(checked_rid_shifts([1, usize::MAX].into_iter(), usize::MAX).is_err());
+        assert!(checked_rid_shifts([i32::MAX as usize, 1].into_iter(), usize::MAX).is_err());
+    }
+
+    #[test]
+    fn split_disk_rejects_reference_ids_outside_their_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("part");
+        let prefix = prefix.to_str().unwrap();
+        let query = dir.path().join("query");
+        std::fs::write(&query, b">q\nN\n").unwrap();
+        let opt = MapOpt::default();
+        let mi = MmIdx::new(5, 4, 2, crate::flags::IdxFlags::empty());
+        let mut file = split::create_split_tmp(prefix, 0, &mi).unwrap();
+        // The header names no references, so even ID zero is out of range.
+        let record = SplitQueryRecord {
+            n_reg: 1,
+            regs: vec![AlignReg::default()],
+            ..Default::default()
+        };
+        split::write_split_query_record(&mut file, &record, opt.flag.contains(MapFlags::CIGAR))
+            .unwrap();
+        drop(file);
+        let err =
+            map_file_single_split_disk(&mi, prefix, 1, &opt, query.to_str().unwrap(), 1, None, &[])
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn split_in_memory_records_keep_only_the_requested_extras() {
+        for with_cigar in [false, true] {
+            let reg = AlignReg {
+                rid: 2,
+                extra: Some(Box::new(AlignExtra {
+                    cigar: Cigar(vec![16]),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let result = map::MapResult {
+                regs: vec![reg],
+                rep_len: 7,
+                frag_gap: 22,
+            };
+            let record = split_record(result, with_cigar).unwrap();
+            assert_eq!((record.n_reg, record.rep_len, record.frag_gap), (1, 7, 22));
+            assert_eq!(record.regs[0].rid, 2);
+            let cigar = record.regs[0].extra.as_ref().map(|e| e.cigar.0.as_slice());
+            assert_eq!(cigar, with_cigar.then_some(&[16][..]));
+        }
+    }
+
+    #[test]
     fn test_split_fragment_queries_matches_unsplit_pair() {
         let mut ref_file = tempfile::NamedTempFile::new().unwrap();
         writeln!(ref_file, ">t2").unwrap();
@@ -3089,12 +3157,13 @@ mod tests {
         )
         .unwrap();
         let part_opts = prepare_part_opts(&parts, &opt);
-        let shifts = rid_shifts(&parts);
+        let shifts = rid_shifts(&full, &parts).unwrap();
         let r1 = b"GGACATCCCGATGGTGCAGGTGCTATTAAAGGTTCGTTTG";
         let r2 = b"TCAACGATTAAAGTCCTACCTGTACGAAAGGAC";
 
         let split =
-            map_split_fragment_queries(&parts, &part_opts, &shifts, &opt, "pair", &[r1, r2]);
+            map_split_fragment_queries(&parts, &part_opts, &shifts, &opt, "pair", &[r1, r2])
+                .unwrap();
         let full_res = map::map_frag_queries(&full, &opt, "pair", &[r1, r2]);
 
         assert_eq!(split.len(), 2);
@@ -3140,7 +3209,7 @@ mod tests {
             records: vec![rec1.clone(), rec2.clone()],
         };
 
-        let results = map_fragment_results(&mi, &opt, None, &frag);
+        let results = map_fragment_results(&mi, &opt, None, &frag).unwrap();
         let single1 = map::map_query(&mi, &opt, &rec1.name, &rec1.seq);
         let single2 = map::map_query(&mi, &opt, &rec2.name, &rec2.seq);
 

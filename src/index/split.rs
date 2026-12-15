@@ -30,6 +30,16 @@ pub fn split_tmp_path(prefix: &str, part: usize) -> PathBuf {
     PathBuf::from(format!("{}.{:04}.tmp", prefix, part))
 }
 
+fn invalid_data(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn write_count(writer: &mut impl Write, count: usize) -> io::Result<()> {
+    let count = u32::try_from(count)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "split count exceeds u32"))?;
+    writer.write_all(&count.to_le_bytes())
+}
+
 /// Write the split-part header (k + sequence metadata) to a writer.
 ///
 /// # Parameters
@@ -37,11 +47,13 @@ pub fn split_tmp_path(prefix: &str, part: usize) -> PathBuf {
 /// * `mi` - index part whose k-mer size and sequences are recorded
 pub fn write_split_header<W: Write>(writer: &mut W, mi: &MmIdx) -> io::Result<()> {
     let mut writer = BufWriter::new(writer);
-    writer.write_all(&(mi.k as u32).to_le_bytes())?;
-    writer.write_all(&(mi.seqs.len() as u32).to_le_bytes())?;
+    let k = u32::try_from(mi.k)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "negative split k-mer size"))?;
+    writer.write_all(&k.to_le_bytes())?;
+    write_count(&mut writer, mi.seqs.len())?;
     for seq in &mi.seqs {
         let name = seq.name.as_bytes();
-        writer.write_all(&(name.len() as u32).to_le_bytes())?;
+        write_count(&mut writer, name.len())?;
         writer.write_all(name)?;
         writer.write_all(&seq.len.to_le_bytes())?;
     }
@@ -68,15 +80,25 @@ pub fn create_split_tmp(prefix: &str, part: usize, mi: &MmIdx) -> io::Result<Fil
 pub fn read_split_header<R: Read>(reader: &mut R) -> io::Result<SplitPartHeader> {
     let k = read_u32(reader)?;
     let n_seq = read_u32(reader)?;
-    let mut seqs = Vec::with_capacity(n_seq as usize);
+    let mut seqs = Vec::new();
     let mut offset = 0u64;
     for _ in 0..n_seq {
-        let name_len = read_u32(reader)? as usize;
-        let mut name = vec![0u8; name_len];
-        reader.read_exact(&mut name)?;
+        let name_len = usize::try_from(read_u32(reader)?)
+            .map_err(|_| invalid_data("split name length exceeds usize"))?;
+        // Grow only as bytes arrive, even if the header advertises a very long name.
+        let mut name = Vec::new();
+        while name.len() < name_len {
+            let start = name.len();
+            let count = (name_len - start).min(8192);
+            name.try_reserve(count).map_err(io::Error::other)?;
+            name.resize(start + count, 0);
+            reader.read_exact(&mut name[start..])?;
+        }
         let len = read_u32(reader)?;
+        seqs.try_reserve(1).map_err(io::Error::other)?;
         seqs.push(IdxSeq {
-            name: String::from_utf8_lossy(&name).into_owned(),
+            name: String::from_utf8(name)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
             offset,
             len,
             is_alt: false,
@@ -92,10 +114,12 @@ pub fn read_split_header<R: Read>(reader: &mut R) -> io::Result<SplitPartHeader>
 /// * `prefix` - shared filename prefix
 /// * `n_parts` - number of parts to load (0..n_parts)
 pub fn read_split_headers(prefix: &str, n_parts: usize) -> io::Result<Vec<SplitPartHeader>> {
-    let mut headers = Vec::with_capacity(n_parts);
+    let mut headers = Vec::new();
     for part in 0..n_parts {
         let mut file = File::open(split_tmp_path(prefix, part))?;
-        headers.push(read_split_header(&mut file)?);
+        let header = read_split_header(&mut file)?;
+        headers.try_reserve(1).map_err(io::Error::other)?;
+        headers.push(header);
     }
     Ok(headers)
 }
@@ -128,6 +152,12 @@ pub fn write_split_query_record<W: Write>(
     record: &SplitQueryRecord,
     with_cigar: bool,
 ) -> io::Result<()> {
+    if usize::try_from(record.n_reg).ok() != Some(record.regs.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "split region count does not match records",
+        ));
+    }
     writer.write_all(&record.n_reg.to_le_bytes())?;
     writer.write_all(&record.rep_len.to_le_bytes())?;
     writer.write_all(&record.frag_gap.to_le_bytes())?;
@@ -147,11 +177,16 @@ pub fn read_split_query_record<R: Read>(
     with_cigar: bool,
 ) -> io::Result<SplitQueryRecord> {
     let n_reg = read_i32(reader)?;
+    if n_reg < 0 {
+        return Err(invalid_data("negative split region count"));
+    }
     let rep_len = read_i32(reader)?;
     let frag_gap = read_i32(reader)?;
-    let mut regs = Vec::with_capacity(n_reg.max(0) as usize);
-    for _ in 0..n_reg.max(0) {
-        regs.push(read_align_reg(reader, with_cigar)?);
+    let mut regs = Vec::new();
+    for _ in 0..n_reg {
+        let reg = read_align_reg(reader, with_cigar)?;
+        regs.try_reserve(1).map_err(io::Error::other)?;
+        regs.push(reg);
     }
     Ok(SplitQueryRecord {
         n_reg,
@@ -163,6 +198,9 @@ pub fn read_split_query_record<R: Read>(
 
 /// Merge per-part hits for one query into a unified region set; re-runs
 /// hit filtering / MAPQ to mirror the C single-pass output.
+///
+/// Returns an empty record if the checked merge fails. Use
+/// [`try_merge_split_query_records`] to distinguish errors from no hits.
 ///
 /// # Parameters
 /// * `records` - one record per index part, in part order
@@ -177,15 +215,61 @@ pub fn merge_split_query_records(
     idx_k: i32,
     qlen: i32,
 ) -> SplitQueryRecord {
+    try_merge_split_query_records(records, rid_shifts, opt, idx_k, qlen).unwrap_or_default()
+}
+
+/// Merge records with one checked reference offset per part.
+///
+/// Checks region counts and nonnegative, representable shifted IDs. The caller
+/// must still supply valid mapping options, region fields and part-local IDs
+/// within the reference set, whose length is not stored in the query records.
+pub fn try_merge_split_query_records(
+    records: &[SplitQueryRecord],
+    rid_shifts: &[u32],
+    opt: &MapOpt,
+    idx_k: i32,
+    qlen: i32,
+) -> io::Result<SplitQueryRecord> {
+    if records.len() != rid_shifts.len() {
+        return Err(invalid_data("expected one reference shift per split part"));
+    }
+    let sub_diff = opt
+        .a
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(opt.b))
+        .ok_or_else(|| invalid_data("split score difference overflow"))?;
+    let min_diff = idx_k
+        .checked_mul(2)
+        .filter(|&n| n >= 0)
+        .ok_or_else(|| invalid_data("invalid split k-mer size"))?;
     let mut merged = SplitQueryRecord::default();
     let rep_len_for_mapq = records.iter().map(|r| r.rep_len).max().unwrap_or(0);
     merged.rep_len = rep_len_for_mapq;
     merged.frag_gap = records.first().map(|r| r.frag_gap).unwrap_or(0);
-    for (part, record) in records.iter().enumerate() {
-        let rid_shift = rid_shifts.get(part).copied().unwrap_or(0) as i32;
+    for (record, &shift) in records.iter().zip(rid_shifts) {
+        if usize::try_from(record.n_reg).ok() != Some(record.regs.len()) {
+            return Err(invalid_data("split region count does not match records"));
+        }
+        merged.n_reg = merged
+            .n_reg
+            .checked_add(record.n_reg)
+            .ok_or_else(|| invalid_data("too many split regions"))?;
+        let shift =
+            i32::try_from(shift).map_err(|_| invalid_data("split reference shift exceeds i32"))?;
+        merged
+            .regs
+            .try_reserve(record.regs.len())
+            .map_err(io::Error::other)?;
         for r in &record.regs {
+            if r.rid < 0 {
+                return Err(invalid_data("negative split reference ID"));
+            }
+            let rid = r
+                .rid
+                .checked_add(shift)
+                .ok_or_else(|| invalid_data("split reference ID overflow"))?;
             let mut r = r.clone();
-            r.rid += rid_shift;
+            r.rid = rid;
             if let Some(ref mut p) = r.extra {
                 p.dp_max2 = 0;
             }
@@ -208,12 +292,12 @@ pub fn merge_split_query_records(
         opt.mask_level,
         opt.mask_len,
         &mut merged.regs,
-        opt.a * 2 + opt.b,
+        sub_diff,
         opt.flag.contains(MapFlags::HARD_MLEVEL),
         opt.alt_drop,
     );
     if !opt.flag.contains(MapFlags::ALL_CHAINS) {
-        hit::select_sub(opt.pri_ratio, idx_k * 2, opt.best_n, &mut merged.regs);
+        hit::select_sub(opt.pri_ratio, min_diff, opt.best_n, &mut merged.regs);
         hit::set_sam_pri(&mut merged.regs);
     }
     hit::set_mapq(
@@ -225,8 +309,9 @@ pub fn merge_split_query_records(
         opt.flag.contains(MapFlags::SPLICE),
     );
     hit::sync_regs(&mut merged.regs);
+    // Filtering only removes entries from the checked total.
     merged.n_reg = merged.regs.len() as i32;
-    merged
+    Ok(merged)
 }
 
 fn write_align_reg<W: Write>(writer: &mut W, r: &AlignReg, with_cigar: bool) -> io::Result<()> {
@@ -310,7 +395,7 @@ fn write_extra<W: Write>(writer: &mut W, extra: Option<&AlignExtra>) -> io::Resu
     }
     writer.write_all(&extra.n_ambi.to_le_bytes())?;
     writer.write_all(&[extra.trans_strand])?;
-    writer.write_all(&(extra.cigar.0.len() as u32).to_le_bytes())?;
+    write_count(writer, extra.cigar.0.len())?;
     for &c in &extra.cigar.0 {
         writer.write_all(&c.to_le_bytes())?;
     }
@@ -320,8 +405,10 @@ fn write_extra<W: Write>(writer: &mut W, extra: Option<&AlignExtra>) -> io::Resu
 fn read_extra<R: Read>(reader: &mut R) -> io::Result<Option<AlignExtra>> {
     let mut present = [0u8; 1];
     reader.read_exact(&mut present)?;
-    if present[0] == 0 {
-        return Ok(None);
+    match present[0] {
+        0 => return Ok(None),
+        1 => {}
+        _ => return Err(invalid_data("invalid split extra marker")),
     }
     let dp_score = read_i32(reader)?;
     let dp_max = read_i32(reader)?;
@@ -331,9 +418,11 @@ fn read_extra<R: Read>(reader: &mut R) -> io::Result<Option<AlignExtra>> {
     let mut trans_strand = [0u8; 1];
     reader.read_exact(&mut trans_strand)?;
     let n_cigar = read_u32(reader)?;
-    let mut cigar = Vec::with_capacity(n_cigar as usize);
+    let mut cigar = Vec::new();
     for _ in 0..n_cigar {
-        cigar.push(read_u32(reader)?);
+        let op = read_u32(reader)?;
+        cigar.try_reserve(1).map_err(io::Error::other)?;
+        cigar.push(op);
     }
     Ok(Some(AlignExtra {
         dp_score,
@@ -368,6 +457,94 @@ fn read_f32<R: Read>(reader: &mut R) -> io::Result<f32> {
 mod tests {
     use super::*;
     use crate::flags::IdxFlags;
+
+    #[test]
+    fn split_truncated_counts_do_not_require_the_advertised_storage() {
+        // No complete entries follow the sequence, name, region or CIGAR count.
+        let eof = io::ErrorKind::UnexpectedEof;
+        let mut header = 5u32.to_le_bytes().to_vec();
+        header.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(read_split_header(&mut &header[..]).unwrap_err().kind(), eof);
+        header[4..].copy_from_slice(&1u32.to_le_bytes());
+        header.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(read_split_header(&mut &header[..]).unwrap_err().kind(), eof);
+
+        let mut record = [0u8; 12];
+        record[..4].copy_from_slice(&i32::MAX.to_le_bytes());
+        assert_eq!(
+            read_split_query_record(&mut &record[..], false)
+                .unwrap_err()
+                .kind(),
+            eof
+        );
+
+        let mut extra = Vec::new();
+        write_extra(&mut extra, Some(&AlignExtra::default())).unwrap();
+        let count = extra.len() - 4;
+        extra[count..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(read_extra(&mut &extra[..]).unwrap_err().kind(), eof);
+    }
+
+    #[test]
+    fn split_header_reads_across_name_chunks() {
+        let mut mi = MmIdx::new(5, 4, 2, IdxFlags::empty());
+        mi.seqs.push(IdxSeq {
+            name: "x".repeat(8193),
+            len: 9,
+            offset: 0,
+            is_alt: false,
+        });
+        let mut buf = Vec::new();
+        write_split_header(&mut buf, &mi).unwrap();
+        let header = read_split_header(&mut &buf[..]).unwrap();
+        assert_eq!(header.seqs[0].name, mi.seqs[0].name);
+        assert_eq!(header.seqs[0].len, 9);
+    }
+
+    #[test]
+    fn split_rejects_negative_or_inconsistent_counts() {
+        let err = read_split_query_record(&mut &(-1i32).to_le_bytes()[..], false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let record = SplitQueryRecord {
+            n_reg: 1,
+            ..Default::default()
+        };
+        let mut buf = Vec::new();
+        let err = write_split_query_record(&mut buf, &record, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(buf.is_empty());
+        assert!(
+            try_merge_split_query_records(&[record], &[0], &MapOpt::default(), 15, 50).is_err()
+        );
+    }
+
+    #[test]
+    fn split_checks_reference_shifts_before_merging() {
+        let opt = MapOpt::default();
+        let record = SplitQueryRecord {
+            n_reg: 1,
+            regs: vec![AlignReg {
+                rid: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let records = std::slice::from_ref(&record);
+        let merge = |shifts: &[u32]| try_merge_split_query_records(records, shifts, &opt, 15, 50);
+        let limit = i32::MAX as u32;
+        assert_eq!(merge(&[limit - 1]).unwrap().regs[0].rid, i32::MAX);
+        assert!(merge(&[limit]).is_err());
+        assert!(merge(&[u32::MAX]).is_err());
+        assert!(merge(&[]).is_err());
+        assert!(merge(&[0, 1]).is_err());
+        assert!(merge_split_query_records(records, &[limit], &opt, 15, 50)
+            .regs
+            .is_empty());
+
+        let mut negative = record;
+        negative.regs[0].rid = -1;
+        assert!(try_merge_split_query_records(&[negative], &[1], &opt, 15, 50).is_err());
+    }
 
     #[test]
     fn test_split_header_roundtrip() {
