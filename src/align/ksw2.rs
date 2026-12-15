@@ -73,6 +73,81 @@ impl KswResult {
     }
 }
 
+/// Failed precondition for a KSW kernel. The legacy functions return an
+/// empty result on these errors. Empty sequences are valid empty alignments.
+///
+/// The local kernel accepts `m >= 1`. Extension kernels require `m >= 2`
+/// because SIMD scoring needs both a match and a mismatch entry. Trailing
+/// entries after the first `m * m` matrix cells are ignored. Gap penalties
+/// must be non-negative. The local kernel packs their sum into a `u16`.
+/// Splice extension requires `e > 0` and `q2 > q + e`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum KswError {
+    #[error("alphabet size {size} is less than {minimum}")]
+    Alphabet { size: i8, minimum: i8 },
+    #[error("scoring matrix needs {required} entries but has {actual}")]
+    Matrix { required: usize, actual: usize },
+    #[error("{input} symbol {symbol} is outside the alphabet")]
+    Symbol { input: &'static str, symbol: u8 },
+    #[error("sequence lengths exceed kernel indexing limits")]
+    Length,
+    #[error("invalid gap penalties")]
+    Gap,
+    #[error("conflicting splice directions")]
+    Strand,
+}
+
+fn check_lengths(qlen: usize, tlen: usize) -> Result<(), KswError> {
+    // Leave room for SIMD padding and r + w (anti-diagonal plus band).
+    if qlen.saturating_add(tlen) > i32::MAX as usize / 2
+        || qlen.max(tlen) > isize::MAX as usize / size_of::<Vec<u8>>()
+    {
+        return Err(KswError::Length);
+    }
+    Ok(())
+}
+
+// Safe public callers can supply arbitrary bytes. Check both sequences
+// before even the first profile lookup or SIMD dispatch.
+pub(super) fn check_inputs(
+    query: &[u8],
+    target: &[u8],
+    m: i8,
+    mat: &[i8],
+    minimum: i8,
+) -> Result<(), KswError> {
+    check_lengths(query.len(), target.len())?;
+    if m < minimum {
+        return Err(KswError::Alphabet { size: m, minimum });
+    }
+    let required = m as usize * m as usize;
+    if mat.len() < required {
+        return Err(KswError::Matrix {
+            required,
+            actual: mat.len(),
+        });
+    }
+    for (input, bytes) in [("query", query), ("target", target)] {
+        let symbol = bytes.iter().copied().max().unwrap_or(0);
+        if symbol >= m as u8 {
+            return Err(KswError::Symbol { input, symbol });
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_splice(q: i8, e: i8, q2: i8, flag: KswFlags) -> Result<(), KswError> {
+    // Rotated kernels divide by e. Widen the sum before comparing it to q2.
+    if q < 0 || e <= 0 || i16::from(q2) <= i16::from(q) + i16::from(e) {
+        return Err(KswError::Gap);
+    }
+    if flag.contains(KswFlags::SPLICE_FOR | KswFlags::SPLICE_REV) {
+        return Err(KswError::Strand);
+    }
+    Ok(())
+}
+
 /// Low-level 16-bit local alignment for inversion detection; Rust port of
 /// `ksw_ll_i16` from `minimap2/ksw2_ll_sse.c`. Returns `(score, query_end, target_end)`.
 ///
@@ -83,6 +158,8 @@ impl KswResult {
 /// * `mat` - m*m scoring matrix in row-major one-dimension array
 /// * `gapo` - gap-open penalty (a gap of length l costs `-(gapo + l*gape)`)
 /// * `gape` - gap-extension penalty
+///
+/// Returns `(0, -1, -1)` on invalid input. See [`try_ksw_ll_i16`].
 pub fn ksw_ll_i16(
     query: &[u8],
     target: &[u8],
@@ -91,14 +168,32 @@ pub fn ksw_ll_i16(
     gapo: i32,
     gape: i32,
 ) -> (i32, i32, i32) {
+    try_ksw_ll_i16(query, target, m, mat, gapo, gape).unwrap_or((0, -1, -1))
+}
+
+/// Checked version of [`ksw_ll_i16`]. Returns [`KswError`] before
+/// entering a kernel if input dimensions, symbols or penalties are invalid.
+pub fn try_ksw_ll_i16(
+    query: &[u8],
+    target: &[u8],
+    m: i8,
+    mat: &[i8],
+    gapo: i32,
+    gape: i32,
+) -> Result<(i32, i32, i32), KswError> {
+    check_inputs(query, target, m, mat, 1)?;
+    if gapo < 0 || gape < 0 || i64::from(gapo) + i64::from(gape) > i64::from(u16::MAX) {
+        return Err(KswError::Gap);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("sse2") {
-            // SAFETY: the runtime check above guarantees SSE2 support.
-            return unsafe { ksw_ll_i16_sse2(query, target, m, mat, gapo, gape) };
+            // SAFETY: SSE2 is available and check_inputs bounds the score
+            // matrix and both the profile and target row indices.
+            return Ok(unsafe { ksw_ll_i16_sse2(query, target, m, mat, gapo, gape) });
         }
     }
-    ksw_ll_i16_scalar(query, target, m, mat, gapo, gape)
+    Ok(ksw_ll_i16_scalar(query, target, m, mat, gapo, gape))
 }
 
 fn ksw_ll_i16_scalar(
@@ -346,6 +441,8 @@ fn scalar_band(qlen: i32, tlen: i32, w: i32) -> (i32, bool) {
 /// * `zdrop` - off-diagonal drop-off to stop extension (positive; `<0` to disable)
 /// * `end_bonus` - bonus added when extension reaches either end of the query
 /// * `flag` - `KSW_EZ_*` flags (extension-only, score-only, reverse-cigar, etc.)
+///
+/// Returns [`KswResult::default()`] on invalid input. See [`try_ksw_extz2`].
 pub fn ksw_extz2(
     query: &[u8],
     target: &[u8],
@@ -358,12 +455,33 @@ pub fn ksw_extz2(
     end_bonus: i32,
     flag: KswFlags,
 ) -> KswResult {
+    try_ksw_extz2(query, target, m, mat, q, e, w, zdrop, end_bonus, flag).unwrap_or_default()
+}
+
+/// Checked version of [`ksw_extz2`]. Returns [`KswError`] before
+/// entering a kernel if input dimensions, symbols or penalties are invalid.
+pub fn try_ksw_extz2(
+    query: &[u8],
+    target: &[u8],
+    m: i8,
+    mat: &[i8],
+    q: i8,
+    e: i8,
+    w: i32,
+    zdrop: i32,
+    end_bonus: i32,
+    flag: KswFlags,
+) -> Result<KswResult, KswError> {
+    check_inputs(query, target, m, mat, 2)?;
+    if q < 0 || e < 0 {
+        return Err(KswError::Gap);
+    }
     let qlen = query.len() as i32;
     let tlen = target.len() as i32;
     let mut ez = KswResult::new();
 
     if qlen <= 0 || tlen <= 0 {
-        return ez;
+        return Ok(ez);
     }
 
     let with_cigar = !flag.contains(KswFlags::SCORE_ONLY);
@@ -405,7 +523,8 @@ pub fn ksw_extz2(
         let mut row_max = KSW_NEG_INF;
         let mut row_max_j = j_st;
 
-        // SAFETY: all indices are bounded by array allocations above
+        // SAFETY: check_inputs bounds the matrix offset. The loop limits
+        // bound both the target and each scratch array.
         unsafe {
             let h_prv_ptr = h_prv.as_ptr();
             let h_cur_ptr = h_cur.as_mut_ptr();
@@ -575,7 +694,7 @@ pub fn ksw_extz2(
         }
     }
 
-    ez
+    Ok(ez)
 }
 
 /// Scalar banded NW-like extension with a dual affine gap penalty; Rust port
@@ -596,6 +715,8 @@ pub fn ksw_extz2(
 /// * `zdrop` - off-diagonal drop-off to stop extension (positive; `<0` to disable)
 /// * `end_bonus` - bonus added when extension reaches either end of the query
 /// * `flag` - `KSW_EZ_*` flags
+///
+/// Returns [`KswResult::default()`] on invalid input. See [`try_ksw_extd2`].
 pub fn ksw_extd2(
     query: &[u8],
     target: &[u8],
@@ -610,12 +731,38 @@ pub fn ksw_extd2(
     end_bonus: i32,
     flag: KswFlags,
 ) -> KswResult {
+    try_ksw_extd2(
+        query, target, m, mat, q, e, q2, e2, w, zdrop, end_bonus, flag,
+    )
+    .unwrap_or_default()
+}
+
+/// Checked version of [`ksw_extd2`]. Returns [`KswError`] before
+/// entering a kernel if input dimensions, symbols or penalties are invalid.
+pub fn try_ksw_extd2(
+    query: &[u8],
+    target: &[u8],
+    m: i8,
+    mat: &[i8],
+    q: i8,
+    e: i8,
+    q2: i8,
+    e2: i8,
+    w: i32,
+    zdrop: i32,
+    end_bonus: i32,
+    flag: KswFlags,
+) -> Result<KswResult, KswError> {
+    check_inputs(query, target, m, mat, 2)?;
+    if q < 0 || e < 0 || q2 < 0 || e2 < 0 {
+        return Err(KswError::Gap);
+    }
     let qlen = query.len() as i32;
     let tlen = target.len() as i32;
     let mut ez = KswResult::new();
 
     if qlen <= 0 || tlen <= 0 {
-        return ez;
+        return Ok(ez);
     }
 
     let with_cigar = !flag.contains(KswFlags::SCORE_ONLY);
@@ -823,7 +970,7 @@ pub fn ksw_extd2(
         }
     }
 
-    ez
+    Ok(ez)
 }
 
 /// Scalar splice-aware extension alignment; partial Rust port of
@@ -844,6 +991,8 @@ pub fn ksw_extd2(
 /// * `zdrop` - off-diagonal drop-off to stop extension (positive; `<0` to disable)
 /// * `end_bonus` - bonus added when extension reaches either end of the query
 /// * `flag` - `KSW_EZ_*` flags (including `SPLICE_FOR`/`SPLICE_REV`/`SPLICE_FLANK`)
+///
+/// Returns [`KswResult::default()`] on invalid input. See [`try_ksw_exts2`].
 pub fn ksw_exts2(
     query: &[u8],
     target: &[u8],
@@ -858,11 +1007,35 @@ pub fn ksw_exts2(
     end_bonus: i32,
     flag: KswFlags,
 ) -> KswResult {
+    try_ksw_exts2(
+        query, target, m, mat, q, e, q2, noncan, w, zdrop, end_bonus, flag,
+    )
+    .unwrap_or_default()
+}
+
+/// Checked version of [`ksw_exts2`]. Returns [`KswError`] before
+/// entering a kernel if input dimensions, symbols or penalties are invalid.
+pub fn try_ksw_exts2(
+    query: &[u8],
+    target: &[u8],
+    m: i8,
+    mat: &[i8],
+    q: i8,
+    e: i8,
+    q2: i8,
+    noncan: i8,
+    w: i32,
+    zdrop: i32,
+    end_bonus: i32,
+    flag: KswFlags,
+) -> Result<KswResult, KswError> {
+    check_inputs(query, target, m, mat, 2)?;
+    check_splice(q, e, q2, flag)?;
     let qlen = query.len();
     let tlen = target.len();
     let mut ez = KswResult::new();
-    if qlen == 0 || tlen == 0 || q2 <= q + e {
-        return ez;
+    if qlen == 0 || tlen == 0 {
+        return Ok(ez);
     }
 
     let with_cigar = !flag.contains(KswFlags::SCORE_ONLY);
@@ -894,6 +1067,10 @@ pub fn ksw_exts2(
     }
 
     let cols = tlen + 1;
+    // On 32-bit targets the flattened matrix can overflow usize.
+    if (qlen + 1).saturating_mul(cols) > isize::MAX as usize / size_of::<usize>() {
+        return Err(KswError::Length);
+    }
     let idx = |i: usize, j: usize| i * cols + j;
     let mut h = vec![KSW_NEG_INF; (qlen + 1) * cols];
     let mut ins = vec![KSW_NEG_INF; (qlen + 1) * cols];
@@ -1081,7 +1258,7 @@ pub fn ksw_exts2(
         }
         ez.cigar = cigar;
     }
-    ez
+    Ok(ez)
 }
 
 /// Rotated anti-diagonal scalar DP version of `ksw_exts2_sse`. Faithfully
@@ -1107,6 +1284,8 @@ pub fn ksw_exts2(
 /// * `junc_pen` - penalty applied at non-junction positions when `junc` is set
 /// * `junc` - optional per-base junction annotation (donor/acceptor flags)
 /// * `flag` - `KSW_EZ_*` flags (including `SPLICE_FOR`/`SPLICE_REV`/`SPLICE_FLANK`)
+///
+/// Returns [`KswResult::default()`] on invalid input. See [`try_ksw_exts2_rot`].
 pub fn ksw_exts2_rot(
     query: &[u8],
     target: &[u8],
@@ -1124,6 +1303,34 @@ pub fn ksw_exts2_rot(
     junc: Option<&[u8]>,
     flag: KswFlags,
 ) -> KswResult {
+    try_ksw_exts2_rot(
+        query, target, m, mat, q, e, q2, noncan, _w, zdrop, end_bonus, junc_bonus, junc_pen, junc,
+        flag,
+    )
+    .unwrap_or_default()
+}
+
+/// Checked version of [`ksw_exts2_rot`]. Returns [`KswError`] before
+/// entering a kernel if input dimensions, symbols or penalties are invalid.
+pub fn try_ksw_exts2_rot(
+    query: &[u8],
+    target: &[u8],
+    m: i8,
+    mat: &[i8],
+    q: i8,
+    e: i8,
+    q2: i8,
+    noncan: i8,
+    _w: i32,
+    zdrop: i32,
+    end_bonus: i32,
+    junc_bonus: i8,
+    junc_pen: i8,
+    junc: Option<&[u8]>,
+    flag: KswFlags,
+) -> Result<KswResult, KswError> {
+    check_inputs(query, target, m, mat, 2)?;
+    check_splice(q, e, q2, flag)?;
     #[inline]
     fn i8_sem(v: i32) -> i32 {
         v as i8 as i32
@@ -1132,8 +1339,8 @@ pub fn ksw_exts2_rot(
     let qlen = query.len() as i32;
     let tlen = target.len() as i32;
     let mut ez = KswResult::new();
-    if m <= 1 || qlen <= 0 || tlen <= 0 || q2 <= q + e {
-        return ez;
+    if qlen == 0 || tlen == 0 {
+        return Ok(ez);
     }
     let with_cigar = !flag.contains(KswFlags::SCORE_ONLY);
     let approx_max = flag.contains(KswFlags::APPROX_MAX);
@@ -1173,7 +1380,7 @@ pub fn ksw_exts2_rot(
         }
     }
     if -min_sc > 2 * (q_i + e as i32) {
-        return ez;
+        return Ok(ez);
     }
     let _ = max_sc;
 
@@ -1196,7 +1403,10 @@ pub fn ksw_exts2_rot(
     }
     let tlen_padded = ((tlen + 15) / 16) * 16;
     let n_anti = (qlen + tlen - 1) as usize;
-    let max_bt = (qlen.min(tlen) as usize) * n_anti;
+    let max_bt = (qlen.min(tlen) as usize).saturating_mul(n_anti);
+    if with_cigar && max_bt > isize::MAX as usize {
+        return Err(KswError::Length);
+    }
 
     let mut scratch = KSW_EXTS2_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
     scratch.donor.resize(tlen_padded as usize, (-sp[3]) as i8);
@@ -2037,7 +2247,7 @@ pub fn ksw_exts2_rot(
     }
 
     KSW_EXTS2_SCRATCH.with(|c| *c.borrow_mut() = scratch);
-    ez
+    Ok(ez)
 }
 
 fn ksw_apply_zdrop_rot(ez: &mut KswResult, h: i32, r: i32, t: i32, zdrop: i32, e: i8) -> bool {
@@ -2284,6 +2494,95 @@ mod tests {
         let mut mat = Vec::new();
         gen_simple_mat(5, &mut mat, 2, 4, 1);
         mat
+    }
+
+    #[test]
+    fn rejects_out_of_range_kernel_lengths_before_narrowing() {
+        assert_eq!(check_lengths(0, 0), Ok(()));
+        assert_eq!(check_lengths(i32::MAX as usize, 1), Err(KswError::Length));
+        assert_eq!(check_lengths(usize::MAX, 1), Err(KswError::Length));
+    }
+
+    #[test]
+    fn checked_kernels_share_input_errors() {
+        use crate::align::ksw2_simd::*;
+        let mat = make_mat();
+        let good = &[0, 4][..];
+        let bad = &[0, 5][..];
+        let f = KswFlags::GENERIC_SC;
+        let m = 5;
+        let short = KswError::Matrix {
+            required: 25,
+            actual: 24,
+        };
+        let symbol = |input| KswError::Symbol { input, symbol: 5 };
+        for (q, t, a, error) in [
+            (good, good, &mat[..24], short),
+            (bad, good, &mat[..], symbol("query")),
+            (good, bad, &mat[..], symbol("target")),
+        ] {
+            assert_eq!(try_ksw_ll_i16(q, t, m, a, 4, 2), Err(error));
+            assert_eq!(ksw_ll_i16(q, t, m, a, 4, 2), (0, -1, -1));
+            for result in [
+                try_ksw_extz2(q, t, m, a, 4, 2, -1, 50, 0, f),
+                try_ksw_extz2_dispatch(q, t, m, a, 4, 2, -1, 50, 0, f),
+                try_ksw_extd2(q, t, m, a, 4, 2, 12, 1, -1, 50, 0, f),
+                try_ksw_extd2_dispatch(q, t, m, a, 4, 2, 12, 1, -1, 50, 0, f),
+                try_ksw_exts2(q, t, m, a, 4, 2, 12, 9, -1, 50, 0, f),
+                try_ksw_exts2_rot(q, t, m, a, 4, 2, 12, 9, -1, 50, 0, 0, 0, None, f),
+                try_ksw_exts2_dispatch(q, t, m, a, 4, 2, 12, 9, -1, 50, 0, 0, 0, None, f),
+            ] {
+                assert_eq!(result.unwrap_err(), error);
+            }
+            let fallback = ksw_extz2_dispatch(q, t, m, a, 4, 2, -1, 50, 0, f);
+            assert_eq!(fallback.score, KSW_NEG_INF);
+            assert!(fallback.cigar.is_empty());
+        }
+    }
+
+    #[test]
+    fn kernel_preconditions_cover_alphabet_and_penalty_edges() {
+        use crate::align::ksw2_simd::*;
+        let f = KswFlags::empty();
+        let seq = &[0];
+        let mat = make_mat();
+        for m in [i8::MIN, 0] {
+            assert!(matches!(
+                try_ksw_ll_i16(seq, seq, m, &mat, 4, 2),
+                Err(KswError::Alphabet { .. })
+            ));
+        }
+        assert_eq!(try_ksw_ll_i16(seq, seq, 1, &[2], 4, 2), Ok((2, 0, 0)));
+        assert_eq!(
+            try_ksw_ll_i16(seq, seq, 1, &[2], i32::MAX, 2),
+            Err(KswError::Gap)
+        );
+        assert_eq!(try_ksw_ll_i16(&[], seq, 5, &mat, 4, 2), Ok((0, -1, -1)));
+        assert!(matches!(
+            try_ksw_extz2_dispatch(seq, seq, 1, &[2], 4, 2, -1, 50, 0, f),
+            Err(KswError::Alphabet { .. })
+        ));
+        assert!(try_ksw_extz2_dispatch(seq, seq, 5, &mat, 4, 2, i32::MAX, 50, 0, f).is_ok());
+        for (q, e) in [(4, 0), (127, 1)] {
+            let result =
+                try_ksw_exts2_dispatch(seq, seq, 5, &mat, q, e, 12, 9, -1, 50, 0, 0, 0, None, f);
+            assert_eq!(result.unwrap_err(), KswError::Gap);
+        }
+    }
+
+    #[test]
+    fn rotated_splice_traceback_uses_full_rows_even_with_a_small_band() {
+        let mat = make_mat();
+        let seq = &[0; 49];
+        use crate::align::ksw2_simd::try_ksw_exts2_dispatch;
+        let flag = KswFlags::empty();
+        let run = |w| {
+            try_ksw_exts2_dispatch(seq, seq, 5, &mat, 4, 2, 12, 9, w, 50, 0, 0, 0, None, flag)
+                .unwrap()
+        };
+        let full = run(-1);
+        assert!(!full.cigar.is_empty());
+        assert_eq!(run(1).cigar, full.cigar);
     }
 
     #[test]
