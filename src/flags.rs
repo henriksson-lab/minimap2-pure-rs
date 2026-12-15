@@ -45,6 +45,8 @@ bitflags! {
         const WEAK_PAIRING   = 0x4000000000;
         const SR_RNA         = 0x8000000000;
         const OUT_JUNC       = 0x10000000000;
+        /// Rust-only. Return InvalidData on malformed FASTQ qualities.
+        const STRICT_FASTQ   = 1 << 63;
     }
 
     /// Index flags (mm_idxopt_t::flag). Mirrors MM_I_* from minimap.h.
