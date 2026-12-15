@@ -78,26 +78,43 @@ impl Cigar {
         self.0.is_empty()
     }
 
+    /// Decode a packed element, returning `None` for an unknown opcode.
+    /// This checks the opcode only. Record formatting also checks lengths.
+    #[inline]
+    pub fn try_decode(cigar_val: u32) -> Option<(CigarOp, u32)> {
+        let op = CigarOp::from_u8((cigar_val & 0xf) as u8)?;
+        Some((op, cigar_val >> 4))
+    }
+
     /// Decode a single BAM-encoded CIGAR element into its `(op, len)` pair.
+    ///
+    /// # Panics
+    /// Panics for opcodes outside 0..=8. Use [`Self::try_decode`] for external data.
     ///
     /// # Parameters
     /// * `cigar_val` - the packed `(len << 4) | op` value
     #[inline]
     pub fn decode(cigar_val: u32) -> (CigarOp, u32) {
-        let op = CigarOp::from_u8((cigar_val & 0xf) as u8).unwrap();
-        let len = cigar_val >> 4;
-        (op, len)
+        Self::try_decode(cigar_val).expect("unknown CIGAR opcode")
     }
 
     /// Render the CIGAR as a human-readable string such as `10M2I5M`.
+    ///
+    /// # Panics
+    /// Panics on an unknown opcode. See [`Self::try_format`].
     pub fn format(&self) -> String {
+        self.try_format().expect("unknown CIGAR opcode")
+    }
+
+    /// Render a CIGAR, returning `None` if any opcode is unknown.
+    pub fn try_format(&self) -> Option<String> {
         let mut s = String::new();
         for &c in &self.0 {
-            let (op, len) = Self::decode(c);
+            let (op, len) = Self::try_decode(c)?;
             s.push_str(&len.to_string());
             s.push(op.to_char() as char);
         }
-        s
+        Some(s)
     }
 }
 
@@ -279,6 +296,19 @@ mod tests {
         let (op, len) = Cigar::decode(c.0[0]);
         assert_eq!(op, CigarOp::Match);
         assert_eq!(len, 10);
+    }
+
+    #[test]
+    fn checked_cigar_opcodes() {
+        for op in 0..=8 {
+            let word = (17 << 4) | op;
+            assert_eq!(Cigar::try_decode(word), Some(Cigar::decode(word)));
+        }
+        for op in 9..=15 {
+            let word = (17 << 4) | op;
+            assert_eq!(Cigar::try_decode(word), None);
+            assert_eq!(Cigar(vec![16, word]).try_format(), None);
+        }
     }
 
     #[test]
