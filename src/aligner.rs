@@ -46,6 +46,17 @@ impl Aligner {
         }
     }
 
+    /// Validate the index and options before mapping. For repeated queries,
+    /// reuse [`map::CheckedMapper`] to scan the index only once.
+    pub fn try_map(&self, seq: &[u8]) -> Result<Vec<AlignReg>, String> {
+        Ok(self.try_map_named("", seq)?.regs)
+    }
+
+    /// Checked counterpart to [`Self::map_named`]. Scans the index on each call.
+    pub fn try_map_named(&self, name: &str, seq: &[u8]) -> Result<map::MapResult, String> {
+        map::try_map_query(&self.idx, &self.map_opt, name, seq)
+    }
+
     /// Map a single anonymous query sequence and return its alignment regions.
     ///
     /// # Parameters
