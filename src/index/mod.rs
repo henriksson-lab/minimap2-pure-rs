@@ -14,8 +14,10 @@ use flate2::read::GzDecoder;
 use hashbrown::HashMap;
 use rayon::prelude::*;
 use std::io::{BufRead, BufReader, Cursor, Read};
-use std::sync::mpsc;
+use std::sync::{mpsc, LazyLock};
 use std::thread;
+
+type BucketPool = LazyLock<Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>>;
 
 /// The minimap2 index. Mirrors mm_idx_t.
 pub struct MmIdx {
@@ -319,8 +321,24 @@ impl MmIdx {
 
     /// Post-process all buckets (sort + build hash tables).
     fn post_process(&mut self) {
+        // Share one startup attempt across index parts, even under a thread limit.
+        static POOL: BucketPool = LazyLock::new(|| rayon::ThreadPoolBuilder::new().build());
+        self.post_process_with(&POOL);
+    }
+
+    fn post_process_with(&mut self, pool: &BucketPool) {
         let bb = self.bucket_bits;
-        self.buckets.par_iter_mut().for_each(|b| b.post_process(bb));
+        let mut parallel = || self.buckets.par_iter_mut().for_each(|b| b.post_process(bb));
+        // A bare parallel iterator outside a worker can panic starting Rayon's global pool.
+        if rayon::current_thread_index().is_some() {
+            parallel();
+        } else if let Ok(pool) = pool.as_ref() {
+            pool.install(parallel);
+        } else {
+            for bucket in &mut self.buckets {
+                bucket.post_process(bb);
+            }
+        }
     }
 
     /// Build an index from a FASTA/FASTQ file. Matches mm_idx_gen().
@@ -713,6 +731,41 @@ impl MmIdx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_bucket_sort(pool: &BucketPool) {
+        let mut idx = MmIdx::new(5, 10, 2, IdxFlags::empty());
+        idx.add_minimizers(&[
+            Mm128::new(5 << 8, 13),
+            Mm128::new(2 << 8, 42),
+            Mm128::new(5 << 8, 3),
+        ]);
+        idx.post_process_with(pool);
+        assert_eq!(idx.get(5), (2, &[3, 13][..]));
+        assert_eq!(idx.get(2), (1, &[42][..]));
+        assert_eq!(idx.get(0), (0, &[][..]));
+    }
+
+    #[test]
+    fn sort_buckets_when_workers_cannot_start() {
+        let pool: BucketPool = LazyLock::new(|| {
+            rayon::ThreadPoolBuilder::new()
+                .spawn_handler(|_| Err(std::io::Error::other("thread limit")))
+                .build()
+        });
+        check_bucket_sort(&pool);
+        assert!(pool.is_err());
+        check_bucket_sort(&pool);
+    }
+
+    #[test]
+    fn sort_buckets_reuses_callers_pool() {
+        let unused: BucketPool = LazyLock::new(|| panic!("unexpected second pool"));
+        let caller = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        caller.install(|| check_bucket_sort(&unused));
+    }
 
     #[test]
     fn invalid_index_builder_arguments_and_reference_ranges() {
