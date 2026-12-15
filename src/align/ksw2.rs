@@ -320,6 +320,17 @@ fn apply_zdrop(ez: &mut KswResult, h: i32, i: i32, j: i32, zdrop: i32, e: i8) ->
     false
 }
 
+// C's extz2/extd2 stop at the first empty anti-diagonal. In row order,
+// visit only rows with a column in the band and also detect an unreachable
+// last column when the target is longer. At width zero, anti-diagonal 1
+// is already empty, so only the first cell is reachable.
+fn scalar_band(qlen: i32, tlen: i32, w: i32) -> (i32, bool) {
+    if w == 0 {
+        return (1, qlen != 1 || tlen != 1);
+    }
+    (qlen.min(tlen.saturating_add(w)), (qlen - tlen).abs() > w)
+}
+
 /// Scalar banded NW-like extension with a single affine gap penalty; Rust port
 /// of `ksw_extz2_sse` from `minimap2/ksw2_extz2_sse.c` (used as fallback when
 /// SSE2 is unavailable).
@@ -379,11 +390,10 @@ pub fn ksw_extz2(
     let last_col = (tlen - 1) as usize;
     let last_row = qlen - 1;
 
-    // Initialize h_prv: first row (i=0)
-    // Only cell (0,0) gets score from scoring matrix; rest start at NEG_INF
-    // We handle row 0 specially below
-
-    for i in 0..qlen {
+    let (rows, exhausted) = scalar_band(qlen, tlen, w);
+    // A dropped traceback needs the peak even when score-based Z-drop is off.
+    let track_max = (zdrop >= 0 || exhausted) && !flag.contains(KswFlags::APPROX_MAX);
+    for i in 0..rows {
         let iu = i as usize;
         let qi = query[iu] as usize;
         let qi_row = qi * m_u; // precompute row offset
@@ -479,8 +489,7 @@ pub fn ksw_extz2(
             }
         }
 
-        // Z-drop: skip for APPROX_MAX
-        if zdrop >= 0 && !flag.contains(KswFlags::APPROX_MAX) && row_max > KSW_NEG_INF / 2 {
+        if track_max && row_max > KSW_NEG_INF / 2 {
             if apply_zdrop(&mut ez, row_max, row_max_j as i32, i, zdrop, e) {
                 break;
             }
@@ -489,6 +498,7 @@ pub fn ksw_extz2(
         std::mem::swap(&mut h_cur, &mut h_prv);
         h_cur[j_st..j_en].fill(KSW_NEG_INF);
     }
+    ez.zdropped |= exhausted;
 
     // Compute final score for full alignment (non-extension)
     if !is_extz && qlen > 0 && tlen > 0 {
@@ -625,7 +635,9 @@ pub fn ksw_extd2(
         Vec::new()
     };
 
-    for i in 0..qlen {
+    let (rows, exhausted) = scalar_band(qlen, tlen, w);
+    let track_max = (zdrop >= 0 || exhausted) && !flag.contains(KswFlags::APPROX_MAX);
+    for i in 0..rows {
         let iu = i as usize;
         let qi = query[iu] as usize;
         let j_st = if i > w { (i - w) as usize } else { 0 };
@@ -721,9 +733,7 @@ pub fn ksw_extd2(
             }
         }
 
-        // Z-drop check: skip for APPROX_MAX (matching SIMD behavior where the
-        // approximate tracking path only checks z-drop with APPROX_DROP flag)
-        if zdrop >= 0 && !flag.contains(KswFlags::APPROX_MAX) {
+        if track_max {
             let best_j = (j_st..j_en).max_by_key(|&j| h_cur[j]).unwrap_or(j_st);
             if h_cur[best_j] > KSW_NEG_INF / 2 {
                 if apply_zdrop(&mut ez, h_cur[best_j], best_j as i32, i, zdrop, e2) {
@@ -735,6 +745,7 @@ pub fn ksw_extd2(
         std::mem::swap(&mut h_cur, &mut h_prv);
         h_cur.iter_mut().for_each(|x| *x = KSW_NEG_INF);
     }
+    ez.zdropped |= exhausted;
 
     // Score: for non-extension, score = H[qlen-1][tlen-1].
     // For extension, score is the max along the last query row (mqe) or last target col (mte).
@@ -856,7 +867,7 @@ pub fn ksw_exts2(
 
     let with_cigar = !flag.contains(KswFlags::SCORE_ONLY);
     let is_extz = flag.contains(KswFlags::EXTZ_ONLY);
-    let band = if w < 0 { qlen.max(tlen) as i32 } else { w };
+    let band = if w < 0 { qlen.max(tlen) } else { w as usize };
     let qe = q as i32 + e as i32;
     let splice_open = q2 as i32;
     let m_u = m as usize;
@@ -899,13 +910,10 @@ pub fn ksw_exts2(
     };
     h[idx(0, 0)] = 0;
 
-    for i in 0..=qlen {
-        let j_st = if i as i32 > band {
-            i - band as usize
-        } else {
-            0
-        };
-        let j_en = (i + band as usize).min(tlen);
+    // This row-based splice variant also visits the initial boundary row.
+    for i in 0..=qlen.min(tlen.saturating_add(band)) {
+        let j_st = i.saturating_sub(band);
+        let j_en = i.saturating_add(band).min(tlen);
         let mut best_splice = KSW_NEG_INF;
         let mut best_splice_j = 0usize;
 
@@ -1019,6 +1027,7 @@ pub fn ksw_exts2(
         }
     }
 
+    ez.zdropped |= qlen.abs_diff(tlen) > band;
     ez.score = h[idx(qlen, tlen)];
     if with_cigar {
         let (mut i, mut j) = if !ez.zdropped && !is_extz {
@@ -2351,6 +2360,65 @@ mod tests {
         assert_eq!((ez.max_t, ez.max_q), (7, 3));
         assert!(apply_zdrop(&mut ez, -20, 12, 4, 10, 2));
         assert_eq!((ez.max_t, ez.max_q), (7, 3));
+    }
+
+    #[test]
+    fn scalar_band_exhaustion_keeps_the_peak() {
+        // Call the scalar kernels directly, even on hosts with SSE2.
+        let mat = make_mat();
+        let short = &[0; 2][..];
+        let long = &[0; 7][..];
+        for (a, b) in [(long, short), (short, long)] {
+            for (flag, z) in [
+                (KswFlags::empty(), 100),
+                (KswFlags::EXTZ_ONLY, -1),
+                (KswFlags::SCORE_ONLY, -1),
+            ] {
+                for ez in [
+                    ksw_extz2(a, b, 5, &mat, 4, 2, 1, z, 10, flag),
+                    ksw_extd2(a, b, 5, &mat, 4, 2, 12, 1, 1, z, 10, flag),
+                    ksw_exts2(a, b, 5, &mat, 4, 2, 12, 9, 1, z, 10, flag),
+                ] {
+                    assert!(ez.zdropped && !ez.reach_end);
+                    assert_eq!(ez.score, KSW_NEG_INF);
+                    assert_eq!((ez.max, ez.max_q, ez.max_t), (4, 1, 1));
+                    if flag.contains(KswFlags::SCORE_ONLY) {
+                        assert!(ez.cigar.is_empty());
+                    } else {
+                        assert_eq!(ez.cigar, [2 << 4]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_band_boundaries() {
+        let mat = make_mat();
+        for (qlen, tlen, w, dropped) in [
+            (1, 1, 0, false),
+            (2, 2, 0, true),
+            (3, 2, 1, false),
+            (2, 3, 1, false),
+            (4, 2, 1, true),
+            (2, 4, 1, true),
+            (4, 2, -1, false),
+            (4, 2, i32::MAX, false),
+        ] {
+            let a = &[0; 4][..qlen];
+            let b = &[0; 4][..tlen];
+            let flag = KswFlags::APPROX_MAX;
+            for ez in [
+                ksw_extz2(a, b, 5, &mat, 4, 2, w, 100, 0, flag),
+                ksw_extd2(a, b, 5, &mat, 4, 2, 12, 1, w, 100, 0, flag),
+            ] {
+                assert_eq!(ez.zdropped, dropped);
+                if dropped {
+                    assert_eq!(ez.score, KSW_NEG_INF);
+                    assert!(ez.cigar.is_empty());
+                }
+            }
+        }
     }
 
     #[test]
