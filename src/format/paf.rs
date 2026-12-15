@@ -1,3 +1,4 @@
+use super::{validate_record, FormatError};
 use crate::flags::MapFlags;
 use crate::index::MmIdx;
 use crate::types::AlignReg;
@@ -78,7 +79,52 @@ fn write_tags(s: &mut String, r: &AlignReg) {
     }
 }
 
+/// Check one low-level PAF record before appending to a reusable buffer.
+/// For a single query pass zero for both segment fields.
+pub fn validate_paf(
+    mi: &MmIdx,
+    qlen: i32,
+    r: Option<&AlignReg>,
+    flag: MapFlags,
+    n_seg: i32,
+    seg_idx: i32,
+) -> Result<(), FormatError> {
+    if qlen < 0 {
+        return Err(FormatError::QuerySpan);
+    }
+    if n_seg < 0 || !(0..n_seg.max(1)).contains(&seg_idx) {
+        return Err(FormatError::Segment);
+    }
+    if let Some(r) = r {
+        // This writer only needs the reference metadata, even with tag flags.
+        validate_record(mi, r, qlen, flag & MapFlags::QSTRAND)?;
+    }
+    Ok(())
+}
+
+/// Check the segment number and record before calling [`write_paf`].
+/// For a single query pass zero for both segment fields.
+pub fn try_write_paf(
+    mi: &MmIdx,
+    qname: &str,
+    qlen: i32,
+    r: Option<&AlignReg>,
+    flag: MapFlags,
+    rep_len: i32,
+    n_seg: i32,
+    seg_idx: i32,
+    comment: Option<&str>,
+) -> Result<String, FormatError> {
+    validate_paf(mi, qlen, r, flag, n_seg, seg_idx)?;
+    Ok(write_paf(
+        mi, qname, qlen, r, flag, rep_len, n_seg, seg_idx, comment,
+    ))
+}
+
 /// Format the core fields and context-free tags for a single PAF record.
+///
+/// Requires [valid regions](super::validate_record), a nonnegative query
+/// length and a valid segment index. See [`try_write_paf`] for checked output.
 ///
 /// Returns the PAF line without a trailing newline. When `r` is `None`, an unmapped
 /// PAF line (12 columns with `*` strand) is emitted instead. Tags that require
@@ -128,7 +174,8 @@ pub fn write_paf(
 /// Append one PAF record to an existing string buffer.
 ///
 /// This is the allocation-free equivalent of [`write_paf`] for hot output
-/// paths that can reuse a per-record or per-batch buffer.
+/// paths that can reuse a per-record or per-batch buffer. The same record
+/// and segment requirements apply. Check them with [`validate_paf`].
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub fn write_paf_into(
@@ -149,6 +196,7 @@ pub fn write_paf_into(
 }
 
 /// Append one PAF record while writing an extra suffix after the query name.
+/// Requires the same record and segment invariants as [`write_paf`]. See [`validate_paf`].
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub fn write_paf_into_with_qname_suffix(
@@ -214,8 +262,7 @@ pub fn write_paf_into_with_qname_suffix(
     }
 
     // CIGAR tag (cg:Z:)
-    if r.extra.is_some() && flag.contains(MapFlags::OUT_CG) {
-        let p = r.extra.as_ref().unwrap();
+    if let Some(p) = r.extra.as_ref().filter(|_| flag.contains(MapFlags::OUT_CG)) {
         s.push_str("\tcg:Z:");
         for &c in &p.cigar.0 {
             let op = c & 0xf;

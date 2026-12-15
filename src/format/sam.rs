@@ -1,3 +1,4 @@
+use super::{query_length, validate_record, FormatError};
 use crate::flags::{CigarOp, MapFlags};
 use crate::format::paf::event_identity;
 use crate::index::MmIdx;
@@ -9,8 +10,8 @@ const MAX_BAM_CIGAR_OP: usize = 65_535;
 
 #[inline]
 fn push_ascii_bytes(s: &mut String, bytes: &[u8]) {
-    // FASTA/FASTQ sequence and quality fields are ASCII by construction.
-    unsafe { s.push_str(std::str::from_utf8_unchecked(bytes)) };
+    // Public callers can supply arbitrary bytes, including clipped UTF-8.
+    s.push_str(&String::from_utf8_lossy(bytes));
 }
 
 /// Build the SAM header text (`@HD`, `@SQ`, optional `@RG`, `@PG`).
@@ -104,8 +105,64 @@ pub fn read_group_id(rg: &str) -> Option<String> {
         .find_map(|field| field.strip_prefix("ID:").map(str::to_owned))
 }
 
+/// Check sequence, quality, clipping and records before calling [`write_sam_record`].
+pub fn try_write_sam_record(
+    mi: &MmIdx,
+    qname: &str,
+    qseq: &[u8],
+    qual: &[u8],
+    r: Option<&AlignReg>,
+    n_regs: usize,
+    regs: &[AlignReg],
+    flag: MapFlags,
+    rep_len: i32,
+) -> Result<String, FormatError> {
+    try_write_sam_record_with_comment(mi, qname, qseq, qual, r, n_regs, regs, flag, rep_len, None)
+}
+
+/// Checked variant of [`write_sam_record_with_comment`]. All supplied regions
+/// must refer to this query, including records used for supplementary tags.
+/// This scans the supplied regions and their CIGARs on each call. When
+/// writing a batch of trusted records, use [`write_sam_record_with_comment`].
+pub fn try_write_sam_record_with_comment(
+    mi: &MmIdx,
+    qname: &str,
+    qseq: &[u8],
+    qual: &[u8],
+    r: Option<&AlignReg>,
+    n_regs: usize,
+    regs: &[AlignReg],
+    flag: MapFlags,
+    rep_len: i32,
+    comment: Option<&str>,
+) -> Result<String, FormatError> {
+    let qlen = query_length(qseq)?;
+    if !qual.is_empty() && (qual.len() != qseq.len() || !qual.is_ascii()) {
+        return Err(FormatError::Quality);
+    }
+    if let Some(r) = r {
+        let tags = flag & (MapFlags::OUT_MD | MapFlags::OUT_CS | MapFlags::OUT_DS);
+        validate_record(mi, r, qlen, tags)?;
+        if sam_long_cigar_in_tag(r, qlen, flag) && r.qs.max(qlen - r.qe) as u32 > u32::MAX >> 4 {
+            return Err(FormatError::QuerySpan);
+        }
+    }
+    for other in regs {
+        if !r.is_some_and(|r| std::ptr::eq(r, other)) {
+            validate_record(mi, other, qlen, MapFlags::empty())?;
+        }
+    }
+    Ok(write_sam_record_with_comment(
+        mi, qname, qseq, qual, r, n_regs, regs, flag, rep_len, comment,
+    ))
+}
+
 /// Format a single SAM record (no FASTA/FASTQ comment). Convenience wrapper around
 /// `write_sam_record_with_comment` with `comment=None`. Matches `mm_write_sam3()`.
+///
+/// Requires [valid regions](super::validate_record) for this index and query,
+/// ASCII sequence and optional same-length ASCII qualities. Packed long CIGAR
+/// clips must fit in 28 bits. See [`try_write_sam_record`] for checked output.
 ///
 /// # Parameters
 /// * `mi` - index (for `RNAME` lookup)
@@ -134,6 +191,8 @@ pub fn write_sam_record(
 }
 
 /// Format a single SAM record with optional FASTA/FASTQ comment passthrough.
+/// The same record and input requirements as [`write_sam_record`] apply.
+/// See [`try_write_sam_record_with_comment`] for checked output.
 ///
 /// # Parameters
 /// * `mi` - index (for `RNAME` lookup)
