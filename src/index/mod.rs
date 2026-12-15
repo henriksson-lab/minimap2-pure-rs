@@ -43,21 +43,28 @@ impl MmIdx {
     /// * `k` - minimizer k-mer size in bases
     /// * `bucket_bits` - bits used to select bucket from minimizer hash (capped at 2*k)
     /// * `flag` - index flags (HPC, NO_SEQ, NO_NAME, ...)
+    ///
+    /// # Panics
+    /// Panics on invalid dimensions or if the bucket reservation fails.
+    /// Use [`Self::try_new`] with caller-supplied parameters.
     pub fn new(w: i32, k: i32, bucket_bits: i32, flag: IdxFlags) -> Self {
-        let b = if k * 2 < bucket_bits {
-            k * 2
-        } else {
-            bucket_bits
-        };
-        let w = if w < 1 { 1 } else { w };
-        let n_buckets = 1usize << b;
-        let mut buckets = Vec::with_capacity(n_buckets);
-        for _ in 0..n_buckets {
-            buckets.push(IdxBucket::new());
+        let bits = bucket_bits.min(k.saturating_mul(2));
+        Self::try_new(w.max(1), k, bits, flag)
+            .expect("failed to create index (use MmIdx::try_new to handle errors)")
+    }
+
+    /// Create an empty index. Accepts `w` in 1..=255, `k` in 1..=28 and
+    /// 0..=30 bucket bits, capped at `2*k`. Reservation errors are returned.
+    /// Unlike [`Self::new`], rejects a nonpositive window instead of clamping it.
+    pub fn try_new(w: i32, k: i32, bucket_bits: i32, flag: IdxFlags) -> std::io::Result<Self> {
+        // Reject unrepresentable signed bucket counts before any allocation.
+        if !(0..=30).contains(&bucket_bits) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "index bucket bits must be in 0..=30",
+            ));
         }
-        let mut index = Self::empty(w, k, b, flag);
-        index.buckets = buckets;
-        index
+        Self::try_for_build(w, k, bucket_bits, flag)
     }
 
     fn empty(w: i32, k: i32, bucket_bits: i32, flag: IdxFlags) -> Self {

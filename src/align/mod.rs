@@ -2682,10 +2682,97 @@ fn compute_cigar_stats(
     (mlen, blen, n_ambi, (dp_max + 0.499) as i32)
 }
 
+/// Check a caller-supplied chain before compacting anchors or draining regions.
+/// On a validation error both mutable inputs are unchanged. This scans the
+/// index once and expects nonoverlapping chains as produced by `gen_regs`.
+pub fn try_align_skeleton(
+    opt: &MapOpt,
+    mi: &MmIdx,
+    qlen: i32,
+    qstr: &[u8],
+    regs: &mut Vec<AlignReg>,
+    a: &mut [Mm128],
+) -> Result<(), String> {
+    use crate::flags::{IdxFlags, MapFlags};
+
+    if usize::try_from(qlen).ok() != Some(qstr.len()) {
+        return Err("query length does not match query slice".into());
+    }
+    if mi.flag.contains(IdxFlags::NO_SEQ) {
+        return Err("skeleton alignment requires packed reference bases".into());
+    }
+    crate::map::CheckedMapper::new(mi, opt)?.check_lengths(&[qstr])?;
+
+    // Compaction visits chains in source order. Disjoint spans imply that
+    // every destination fits and cannot overwrite an unread source.
+    let mut ordered: Vec<_> = regs.iter().collect();
+    ordered.sort_unstable_by_key(|r| r.as_);
+    let mut end = 0;
+    for r in ordered {
+        if r.as_ < end || r.cnt <= 0 {
+            return Err("invalid or overlapping anchor spans".into());
+        }
+        if r.extra.is_some() || r.score < 0 || r.mlen < 0 || r.blen < 0 {
+            return Err("expected unaligned chains with nonnegative lengths and scores".into());
+        }
+        end = r.as_.checked_add(r.cnt).ok_or("anchor range overflow")?;
+        let anchors = a
+            .get(r.as_ as usize..end as usize)
+            .ok_or("missing anchors")?;
+        let seq = mi.seqs.get(r.rid as usize).ok_or("invalid reference ID")?;
+        if r.rs < 0
+            || r.rs >= r.re
+            || r.re > seq.len as i32
+            || r.qs < 0
+            || r.qs >= r.qe
+            || r.qe > qlen
+        {
+            return Err("region outside reference or query".into());
+        }
+        let (qs, qe) = if r.rev && !opt.flag.contains(MapFlags::QSTRAND) {
+            (qlen - r.qe, qlen - r.qs)
+        } else {
+            (r.qs, r.qe)
+        };
+        let mut prev = (-1, -1);
+        for anchor in anchors {
+            let x = anchor.x as i32;
+            let y = anchor.y as i32;
+            let span = ((anchor.y >> 32) & 0xff) as i32;
+            if ((anchor.x << 1) >> 33) as i32 != r.rid
+                || (anchor.x >> 63 != 0) != r.rev
+                || !(r.rs..r.re).contains(&x)
+                || !(qs..qe).contains(&y)
+                || x <= prev.0
+                || y <= prev.1
+                || span == 0
+                || span > y + 1
+                || (!mi.flag.contains(IdxFlags::HPC) && span > x + 1)
+            {
+                return Err("inconsistent anchor coordinates or span".into());
+            }
+            prev = (x, y);
+        }
+        // As in hit::reg_set_coor, the first span can extend left of
+        // reference position zero for homopolymer-compressed seeds.
+        let span = ((anchors[0].y >> 32) & 0xff) as i32;
+        if (anchors[0].x as i32 + 1 - span).max(0) != r.rs
+            || anchors[0].y as i32 + 1 - span != qs
+            || prev != (r.re - 1, qe - 1)
+        {
+            return Err("chain endpoints do not match the supplied region".into());
+        }
+    }
+    align_skeleton(opt, mi, qlen, qstr, regs, a);
+    Ok(())
+}
+
 /// Perform DP alignment for all regions, filling CIGAR and extra fields.
 ///
 /// Simplified version of mm_align_skeleton() from align.c.
 /// If `qlen` does not match the length of `qstr`, the regions and anchors are left unchanged.
+/// Otherwise requires valid options, references and disjoint chain spans.
+/// Use [`try_align_skeleton`] after editing the index, chains or options.
 ///
 /// # Parameters
 /// * `opt` - mapping options (penalties, bandwidth, splice/flags, thresholds)
