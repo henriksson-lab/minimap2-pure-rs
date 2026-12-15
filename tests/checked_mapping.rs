@@ -34,6 +34,8 @@ fn constructor_checks_dimensions_before_arithmetic() {
         (1, 2, 4)
     );
     assert_eq!(MmIdx::try_new(1, 1, 0, flags).unwrap().buckets.len(), 1);
+    assert_eq!(MmIdx::new(256, 1, 0, flags).w, 256);
+    assert_eq!(MmIdx::try_new(1, 1, 30, flags).unwrap().bucket_bits, 2);
 }
 
 #[test]
@@ -42,7 +44,7 @@ fn checked_mapping_matches_trusted_calls() {
     let hits = a.try_map(QUERY).unwrap();
     assert!(!hits.is_empty());
     assert_eq!(hits.len(), a.map(QUERY).len());
-    let checked = CheckedMapper::new(&a.idx, &a.map_opt).unwrap();
+    let checked = a.checked_mapper().unwrap();
     let named = checked.try_map_named("q", QUERY).unwrap();
     assert_eq!(
         a.format_paf("q", QUERY, &named),
@@ -53,6 +55,12 @@ fn checked_mapping_matches_trusted_calls() {
     let expected = map_frag_queries(&a.idx, &a.map_opt, "q", seqs);
     assert_eq!(fragment.len(), expected.len());
     assert_eq!(fragment[1].regs.len(), expected[1].regs.len());
+    let mut opt = a.map_opt.clone();
+    opt.flag |= MapFlags::QSTRAND;
+    assert!(matches!(
+        try_map_frag_queries(&a.idx, &opt, "q", &[QUERY, QUERY]),
+        Err(minimap2::map::MapError::Query(_))
+    ));
 }
 
 #[test]
@@ -115,13 +123,17 @@ fn checked_mapping_rejects_invalid_public_fields() {
         |o| o.transition = 128,
         |o| o.max_gap_ref = i32::MAX,
         |o| o.zdrop = i32::MAX,
-        |o| o.sdust_thres = i32::MAX,
         |o| o.chain_gap_scale = f32::NAN,
     ] {
         let mut opt = a.map_opt.clone();
         change(&mut opt);
         assert!(try_map_query(&a.idx, &opt, "", QUERY).is_err());
     }
+    let opt = MapOpt {
+        sdust_thres: i32::MAX,
+        ..a.map_opt.clone()
+    };
+    assert!(try_map_query(&a.idx, &opt, "", QUERY).is_ok());
     a.map_opt.flag |= MapFlags::CIGAR;
     a.idx.flag |= IdxFlags::NO_SEQ;
     assert!(a.try_map(QUERY).is_err());

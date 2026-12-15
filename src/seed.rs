@@ -527,6 +527,8 @@ pub fn expand_seeds_to_anchors(
 /// across query minimizers with a heap, writes forward-strand anchors from the
 /// front and reverse-strand anchors from the back, then moves reverse anchors
 /// after forward anchors so the result is sorted by `x` without an extra pass.
+/// With `QSTRAND`, uses a radix sort because reverse anchors are ordered by
+/// their transformed reference coordinates.
 ///
 /// # Parameters
 /// * `mi` - minimap2 index
@@ -551,6 +553,11 @@ pub fn expand_seeds_to_anchors_heap(
         .sum();
     if n_a == 0 {
         return Vec::new();
+    }
+    if flag.contains(crate::flags::MapFlags::QSTRAND) {
+        let mut anchors = expand_seeds_to_anchors(mi, seeds, n_a as i64, qname, qlen, flag);
+        crate::sort::radix_sort_mm128(&mut anchors);
+        return anchors;
     }
     let mut positions: Vec<&[u64]> = Vec::with_capacity(seeds.len());
     for seed in seeds {

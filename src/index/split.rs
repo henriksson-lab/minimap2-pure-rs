@@ -204,7 +204,7 @@ pub fn read_split_query_record<R: Read>(
 ///
 /// # Parameters
 /// * `records` - one record per index part, in part order
-/// * `rid_shifts` - additive offsets applied to `rid` of part `i` (must align with `records`)
+/// * `rid_shifts` - additive offsets applied to `rid` of part `i`; omitted offsets are zero
 /// * `opt` - mapping options (preset thresholds, flags)
 /// * `idx_k` - k-mer size of the merged index (any part — all use the same k)
 /// * `qlen` - query length in bases
@@ -215,14 +215,20 @@ pub fn merge_split_query_records(
     idx_k: i32,
     qlen: i32,
 ) -> SplitQueryRecord {
-    try_merge_split_query_records(records, rid_shifts, opt, idx_k, qlen).unwrap_or_default()
+    merge_records(
+        records,
+        rid_shifts.iter().copied().chain(std::iter::repeat(0)),
+        opt,
+        idx_k,
+        qlen,
+    )
+    .unwrap_or_default()
 }
 
 /// Merge records with one checked reference offset per part.
 ///
-/// Checks region counts and nonnegative, representable shifted IDs. The caller
-/// must still supply valid mapping options, region fields and part-local IDs
-/// within the reference set, whose length is not stored in the query records.
+/// Checks region counts, coordinates and nonnegative, representable shifted IDs.
+/// The caller supplies mapping options and part-local IDs within the reference set.
 pub fn try_merge_split_query_records(
     records: &[SplitQueryRecord],
     rid_shifts: &[u32],
@@ -232,6 +238,19 @@ pub fn try_merge_split_query_records(
 ) -> io::Result<SplitQueryRecord> {
     if records.len() != rid_shifts.len() {
         return Err(invalid_data("expected one reference shift per split part"));
+    }
+    merge_records(records, rid_shifts.iter().copied(), opt, idx_k, qlen)
+}
+
+fn merge_records(
+    records: &[SplitQueryRecord],
+    rid_shifts: impl Iterator<Item = u32>,
+    opt: &MapOpt,
+    idx_k: i32,
+    qlen: i32,
+) -> io::Result<SplitQueryRecord> {
+    if qlen < 0 {
+        return Err(invalid_data("negative split query length"));
     }
     let sub_diff = opt
         .a
@@ -246,7 +265,7 @@ pub fn try_merge_split_query_records(
     let rep_len_for_mapq = records.iter().map(|r| r.rep_len).max().unwrap_or(0);
     merged.rep_len = rep_len_for_mapq;
     merged.frag_gap = records.first().map(|r| r.frag_gap).unwrap_or(0);
-    for (record, &shift) in records.iter().zip(rid_shifts) {
+    for (record, shift) in records.iter().zip(rid_shifts) {
         if usize::try_from(record.n_reg).ok() != Some(record.regs.len()) {
             return Err(invalid_data("split region count does not match records"));
         }
@@ -263,6 +282,22 @@ pub fn try_merge_split_query_records(
         for r in &record.regs {
             if r.rid < 0 {
                 return Err(invalid_data("negative split reference ID"));
+            }
+            if r.qs < 0 || r.qs > r.qe || r.qe > qlen || r.rs < 0 || r.rs > r.re {
+                return Err(invalid_data("invalid split alignment span"));
+            }
+            if r.mlen < 0
+                || r.mlen > r.blen
+                || r.extra.as_ref().is_some_and(|extra| {
+                    i64::from(r.blen) + i64::from(extra.n_ambi) > i64::from(i32::MAX)
+                })
+            {
+                return Err(invalid_data("invalid split alignment counts"));
+            }
+            #[cfg(feature = "validateinput")]
+            if let Some(extra) = &r.extra {
+                crate::format::validate_cigar(r, extra)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             }
             let rid = r
                 .rid
@@ -421,6 +456,9 @@ fn read_extra<R: Read>(reader: &mut R) -> io::Result<Option<AlignExtra>> {
     let mut cigar = Vec::new();
     for _ in 0..n_cigar {
         let op = read_u32(reader)?;
+        if Cigar::try_decode(op).is_none() {
+            return Err(invalid_data("invalid split CIGAR opcode"));
+        }
         cigar.try_reserve(1).map_err(io::Error::other)?;
         cigar.push(op);
     }
@@ -540,6 +578,14 @@ mod tests {
         assert!(merge_split_query_records(records, &[limit], &opt, 15, 50)
             .regs
             .is_empty());
+        assert_eq!(
+            merge_split_query_records(records, &[], &opt, 15, 50).regs[0].rid,
+            1
+        );
+
+        let mut bad_span = record.clone();
+        bad_span.regs[0].qs = i32::MIN;
+        assert!(try_merge_split_query_records(&[bad_span], &[0], &opt, 15, 50).is_err());
 
         let mut negative = record;
         negative.regs[0].rid = -1;

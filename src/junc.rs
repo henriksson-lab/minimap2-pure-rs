@@ -4,9 +4,8 @@
 //! in the index for use during splice-aware alignment.
 
 use crate::index::MmIdx;
-use flate2::read::GzDecoder;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Cursor, Read};
+use std::io::{self, BufRead, BufReader, Read};
 
 /// A junction interval on a reference sequence.
 #[derive(Clone, Debug)]
@@ -58,7 +57,9 @@ impl JuncDb {
     /// * `en` - exclusive end of the reference window
     /// * `_rev` - unused (junction bits stay in genomic-strand space; DP handles read orientation)
     pub fn get_junc_array(&self, rid: u32, st: i32, en: i32, _rev: bool) -> Vec<u8> {
-        let len = (en - st) as usize;
+        let Some(len) = en.checked_sub(st).and_then(|len| usize::try_from(len).ok()) else {
+            return Vec::new();
+        };
         let mut junc = vec![0u8; len];
         if (rid as usize) >= self.juncs.len() {
             return junc;
@@ -72,8 +73,8 @@ impl JuncDb {
             if j.strand == 0 || j.st < st || j.en > en {
                 continue;
             }
-            let donor = j.st - st;
-            let acceptor = j.en - st - 1;
+            let donor = i64::from(j.st) - i64::from(st);
+            let acceptor = i64::from(j.en) - i64::from(st) - 1;
             if donor >= 0 && (donor as usize) < len {
                 junc[donor as usize] |= if j.strand == 2 { 8 } else { 1 };
             }
@@ -91,16 +92,7 @@ fn open_maybe_gzip(path: &str) -> io::Result<Box<dyn BufRead>> {
     } else {
         Box::new(File::open(path)?)
     };
-    let mut prefix = [0u8; 2];
-    let mut raw = BufReader::new(raw);
-    let n = raw.read(&mut prefix)?;
-    let head = Cursor::new(prefix[..n].to_vec());
-    let reader: Box<dyn Read> = if n == 2 && prefix == [0x1f, 0x8b] {
-        Box::new(GzDecoder::new(head.chain(raw)))
-    } else {
-        Box::new(head.chain(raw))
-    };
-    Ok(Box::new(BufReader::new(reader)))
+    Ok(Box::new(BufReader::new(crate::bseq::open_maybe_gzip(raw)?)))
 }
 
 fn parse_c_atol(s: &str) -> i32 {
@@ -217,21 +209,37 @@ fn read_bed_intervals(
             if let Some(block_count) = fields.get(9).and_then(|s| parse_block_count(s)) {
                 let block_sizes = parse_comma_i32s(fields[10]);
                 let block_starts = parse_comma_i32s(fields[11]);
-                if block_count >= 2
+                if block_count > 0
                     && block_sizes.len() >= block_count
                     && block_starts.len() >= block_count
                 {
-                    for i in 1..block_count {
-                        let junc_start = chrom_start + block_starts[i - 1] + block_sizes[i - 1];
-                        let junc_end = chrom_start + block_starts[i];
-                        if junc_end > junc_start {
-                            per_ref[rid as usize].push(JuncIntv {
-                                st: junc_start,
-                                en: junc_end,
-                                cnt: 1,
-                                strand,
-                            });
+                    let mut previous_end = None;
+                    for (&start, &size) in block_starts.iter().zip(&block_sizes).take(block_count) {
+                        let start = chrom_start
+                            .checked_add(start)
+                            .filter(|&start| start >= chrom_start);
+                        let Some((start, end)) = start.and_then(|start| {
+                            start
+                                .checked_add(size)
+                                .filter(|&end| size > 0 && end <= chrom_end)
+                                .map(|end| (start, end))
+                        }) else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid BED12 block bounds",
+                            ));
+                        };
+                        if let Some(previous_end) = previous_end {
+                            if start > previous_end {
+                                per_ref[rid as usize].push(JuncIntv {
+                                    st: previous_end,
+                                    en: start,
+                                    cnt: 1,
+                                    strand,
+                                });
+                            }
                         }
+                        previous_end = Some(end);
                     }
                     continue;
                 }
@@ -387,6 +395,7 @@ mod tests {
 
         let mut bed = tempfile::NamedTempFile::new().unwrap();
         writeln!(bed, "chr1\t0\t50\tjunc1\t100\t+\t0\t50\t0\t2\t10,10\t0,30").unwrap();
+        writeln!(bed, "chr1\t0\t50\texon\t100\t+\t0\t50\t0\t1\t50,\t0,").unwrap();
         bed.flush().unwrap();
 
         let n = read_junc_bed(&mut mi, bed.path().to_str().unwrap()).unwrap();

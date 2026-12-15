@@ -1,5 +1,5 @@
 mod checked;
-pub use checked::{try_map_frag_queries, try_map_query, CheckedMapper};
+pub use checked::{try_map_frag_queries, try_map_query, CheckedMapper, MapError};
 
 use crate::align;
 use crate::chain;
@@ -13,7 +13,7 @@ use crate::sdust;
 use crate::seed;
 use crate::sketch::mm_sketch;
 use crate::sort::radix_sort_mm128;
-use crate::types::{AlignReg, Mm128};
+use crate::types::{AlignReg, Mm128, MM_MAX_SEG};
 
 /// Result of mapping a single query.
 pub struct MapResult {
@@ -161,28 +161,6 @@ pub fn map_query(mi: &MmIdx, opt: &MapOpt, qname: &str, qseq: &[u8]) -> MapResul
         Some(qname),
         qlen,
     );
-    if anchors.is_empty() {
-        if should_rechain_repetitive_short_read(opt, rep_len) {
-            seed_result =
-                seed::collect_matches(mi, &mv, qlen, opt.max_occ, opt.max_max_occ, opt.occ_dist);
-            rep_len = seed_result.rep_len;
-            anchors = expand_seed_anchors(
-                mi,
-                opt,
-                &seed_result.seeds,
-                seed_result.n_a,
-                Some(qname),
-                qlen,
-            );
-        }
-        if anchors.is_empty() {
-            return MapResult {
-                regs: Vec::new(),
-                rep_len,
-                frag_gap: opt.max_gap,
-            };
-        }
-    }
     sort_seed_anchors(opt, &mut anchors);
 
     // Step 5: Chain
@@ -423,14 +401,17 @@ pub fn map_query(mi: &MmIdx, opt: &MapOpt, qname: &str, qseq: &[u8]) -> MapResul
 /// segment minimizers are chained together first, then split back into
 /// per-segment chains for alignment and pairing.
 ///
-/// Requires a consistent index and options, at most [`crate::types::MM_MAX_SEG`]
-/// segments and a combined length that fits in i32. See [`try_map_frag_queries`].
+/// Requires a consistent index and options and a combined length that fits in i32.
+/// Groups over [`MM_MAX_SEG`] and multi-segment `QSTRAND` calls map each query
+/// independently. Use [`try_map_frag_queries`] to report these cases as errors.
 ///
 /// # Parameters
 /// * `mi` - minimap2 index
-/// * `opt` - mapping parameters; `pe_ori` controls per-segment orientation
-/// * `qname` - shared query name for all segments (after `/1`/`/2` stripping)
-/// * `qseqs` - per-segment query sequences (ASCII); empty segments have no alignments
+/// * `opt` - mapping parameters; a negative `pe_ori` disables the paired-end
+///   alignment step
+/// * `qname` - shared query name for hashing (the original first read name)
+/// * `qseqs` - per-segment query sequences (ASCII), already oriented for
+///   chaining; empty segments have no alignments
 pub fn map_frag_queries(mi: &MmIdx, opt: &MapOpt, qname: &str, qseqs: &[&[u8]]) -> Vec<MapResult> {
     let n_segs = qseqs.len();
     if n_segs == 0 {
@@ -438,6 +419,12 @@ pub fn map_frag_queries(mi: &MmIdx, opt: &MapOpt, qname: &str, qseqs: &[&[u8]]) 
     }
     if n_segs == 1 {
         return vec![map_query(mi, opt, qname, qseqs[0])];
+    }
+    if n_segs > MM_MAX_SEG || opt.flag.contains(MapFlags::QSTRAND) {
+        return qseqs
+            .iter()
+            .map(|seq| map_query(mi, opt, qname, seq))
+            .collect();
     }
     let qlens: Vec<i32> = qseqs.iter().map(|s| s.len() as i32).collect();
     if opt.flag.contains(MapFlags::WEAK_PAIRING)
@@ -486,16 +473,17 @@ pub fn map_frag_queries(mi: &MmIdx, opt: &MapOpt, qname: &str, qseqs: &[&[u8]]) 
             .collect();
     }
 
-    let Some(frag) = chain_fragment(mi, opt, qname, qseqs, &qlens) else {
+    let frag = chain_fragment(mi, opt, qname, qseqs, &qlens);
+    if frag.chains.is_empty() {
         return qseqs
             .iter()
             .map(|_| MapResult {
                 regs: Vec::new(),
-                rep_len: 0,
-                frag_gap: opt.max_gap,
+                rep_len: frag.rep_len,
+                frag_gap: frag.max_chain_gap_ref,
             })
             .collect();
-    };
+    }
 
     let hash = query_hash(qname, qlen_sum, opt);
     let is_splice = opt.flag.contains(MapFlags::SPLICE);
@@ -628,7 +616,7 @@ fn chain_fragment(
     qname: &str,
     qseqs: &[&[u8]],
     qlens: &[i32],
-) -> Option<FragChainResult> {
+) -> FragChainResult {
     let n_segs = qseqs.len() as i32;
     let qlen_sum: i32 = qlens.iter().sum();
     let is_splice = opt.flag.contains(MapFlags::SPLICE);
@@ -672,30 +660,6 @@ fn chain_fragment(
         Some(qname),
         qlen_sum,
     );
-    if anchors.is_empty() {
-        if should_rechain_repetitive_short_read(opt, rep_len) {
-            seed_result = seed::collect_matches(
-                mi,
-                &mv,
-                qlen_sum,
-                opt.max_occ,
-                opt.max_max_occ,
-                opt.occ_dist,
-            );
-            rep_len = seed_result.rep_len;
-            anchors = expand_seed_anchors(
-                mi,
-                opt,
-                &seed_result.seeds,
-                seed_result.n_a,
-                Some(qname),
-                qlen_sum,
-            );
-        }
-        if anchors.is_empty() {
-            return None;
-        }
-    }
     sort_seed_anchors(opt, &mut anchors);
     let mut chain_result = if opt.flag.contains(MapFlags::RMQ) {
         chain::rmq::lchain_rmq(
@@ -727,12 +691,11 @@ fn chain_fragment(
         )
     };
 
-    let mut needs_rechain = chain_result.is_none();
-    if !needs_rechain && opt.max_occ > opt.mid_occ && rep_len > 0 {
-        let ch = chain_result.as_ref().unwrap();
-        needs_rechain = best_chain_segment_count(&ch.chains, &ch.anchors) < n_segs as usize;
-    }
-    if needs_rechain && should_rechain_repetitive_short_read(opt, rep_len) {
+    if should_rechain_repetitive_short_read(opt, rep_len)
+        && chain_result
+            .as_ref()
+            .is_none_or(|ch| best_chain_segment_count(&ch.chains, &ch.anchors) < n_segs as usize)
+    {
         seed_result = seed::collect_matches(
             mi,
             &mv,
@@ -750,9 +713,6 @@ fn chain_fragment(
             Some(qname),
             qlen_sum,
         );
-        if anchors.is_empty() {
-            return None;
-        }
         sort_seed_anchors(opt, &mut anchors);
         chain_result = chain::dp::lchain_dp(
             max_chain_gap_ref,
@@ -770,14 +730,16 @@ fn chain_fragment(
         );
     }
 
-    let chain_result = chain_result?;
-    Some(FragChainResult {
-        anchors: chain_result.anchors,
-        chains: chain_result.chains,
+    let (anchors, chains) = chain_result
+        .map(|ch| (ch.anchors, ch.chains))
+        .unwrap_or_default();
+    FragChainResult {
+        anchors,
+        chains,
         seed_result,
         rep_len,
         max_chain_gap_ref,
-    })
+    }
 }
 
 fn collect_fragment_minimizers(
@@ -1405,6 +1367,8 @@ mod tests {
     use crate::flags::CigarOp;
     use crate::types::{AlignExtra, Cigar};
 
+    const REVERSE_TEST_REF: &[u8] = b"CTCTCAAAGTGCTACTAGTCACTATTGGTGACCTGTATGCTCATCTTAACAGACCTAAACACACTGCCTAGGCCCTAGTGCCGATGAATTTCCCTCCCGACGAGTGACAGACTGTTACGCCGGTACCTAACCGTTGCGAGCGGCGCGGATAGGCAGGTCTCTGTAAGAA";
+
     fn make_test_data() -> (MmIdx, MapOpt) {
         let ref_seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT";
         let mi =
@@ -1448,6 +1412,69 @@ mod tests {
                 .iter()
                 .all(|reg| reg.rid == 0 && reg.seg_id as usize == mapped_id));
         }
+    }
+
+    #[test]
+    fn unmapped_fragments_keep_repeat_length_and_gap() {
+        let reference = b"ACGT".repeat(150);
+        let query = b"ACGT".repeat(25);
+        let mi = MmIdx::build_from_str(11, 21, false, 10, &[&reference], Some(&["ref"])).unwrap();
+        let opt = MapOpt {
+            flag: MapFlags::SR | MapFlags::HEAP_SORT,
+            mid_occ: 1,
+            max_occ: 2,
+            occ_dist: 0,
+            q_occ_frac: 0.0,
+            max_gap_ref: 123,
+            ..MapOpt::default()
+        };
+        let result = map_query(&mi, &opt, "r", &query);
+        assert!(result.regs.is_empty());
+        assert_eq!(result.rep_len, 98);
+        assert_eq!(result.frag_gap, 123);
+
+        for result in map_frag_queries(&mi, &opt, "r", &[&query, &query]) {
+            assert!(result.regs.is_empty());
+            assert_eq!(result.rep_len, 196);
+            assert_eq!(result.frag_gap, 123);
+        }
+    }
+
+    #[test]
+    fn qstrand_with_heap_flag_maps_reverse_alignment() {
+        let reference = REVERSE_TEST_REF;
+        let mi = MmIdx::build_from_str(5, 15, false, 10, &[reference], Some(&["ref"])).unwrap();
+        let opt = MapOpt {
+            flag: MapFlags::QSTRAND | MapFlags::HEAP_SORT | MapFlags::CIGAR,
+            mid_occ: 10,
+            ..MapOpt::default()
+        };
+        let mut query = reference[19..131].to_vec();
+        crate::seq::revcomp_ascii(&mut query);
+        let result = map_query(&mi, &opt, "r", &query);
+        let r = &result.regs[0];
+        let ref_len = reference.len() as i32;
+        assert_eq!(
+            (ref_len - r.re, ref_len - r.rs, r.qs, r.qe, r.rev),
+            (19, 131, 0, 112, true)
+        );
+    }
+
+    #[test]
+    fn short_read_extension_handles_large_end_bonus() {
+        let reference = REVERSE_TEST_REF;
+        let mi = MmIdx::build_from_str(5, 15, false, 10, &[reference], Some(&["ref"])).unwrap();
+        let opt = MapOpt {
+            flag: MapFlags::SR | MapFlags::CIGAR,
+            end_bonus: i32::MAX,
+            mid_occ: 10,
+            ..MapOpt::default()
+        };
+        let mut query = reference[19..131].to_vec();
+        crate::seq::revcomp_ascii(&mut query);
+        let result = map_query(&mi, &opt, "r", &query);
+        let r = &result.regs[0];
+        assert_eq!((r.rs, r.re, r.qs, r.qe, r.rev), (19, 131, 0, 112, true));
     }
 
     #[test]
@@ -1756,7 +1783,7 @@ mod tests {
         let qlens = [q0.len() as i32, q1.len() as i32];
         let qlen_sum: i32 = qlens.iter().sum();
 
-        let frag = chain_fragment(&mi, &opt, "pair", &[q0, q1], &qlens).unwrap();
+        let frag = chain_fragment(&mi, &opt, "pair", &[q0, q1], &qlens);
 
         let mut mv = collect_fragment_minimizers(&mi, &opt, &[q0, q1], &qlens);
         if opt.q_occ_frac > 0.0 {
@@ -1822,7 +1849,7 @@ mod tests {
         let frag = chain_fragment(&mi, &opt, "pair", &[q0, q1], &qlens);
 
         assert!(
-            frag.is_some(),
+            !frag.chains.is_empty(),
             "max_occ rechain should rescue fragment chaining after empty first-pass anchors"
         );
     }

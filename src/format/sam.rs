@@ -136,8 +136,9 @@ pub fn try_write_sam_record_with_comment(
     rep_len: i32,
     comment: Option<&str>,
 ) -> Result<String, FormatError> {
+    super::validate_record_text(qname, comment, flag)?;
     let qlen = query_length(qseq)?;
-    if !qual.is_empty() && (qual.len() != qseq.len() || !qual.is_ascii()) {
+    if !qual.is_empty() && (qual.len() != qseq.len() || !super::valid_sequence_field(qual)) {
         return Err(FormatError::Quality);
     }
     if let Some(r) = r {

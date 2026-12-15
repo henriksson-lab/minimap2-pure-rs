@@ -193,7 +193,7 @@ pub fn try_ksw_ll_i16(
             return Ok(unsafe { ksw_ll_i16_sse2(query, target, m, mat, gapo, gape) });
         }
     }
-    Ok(ksw_ll_i16_scalar(query, target, m, mat, gapo, gape))
+    ksw_ll_i16_scalar(query, target, m, mat, gapo, gape)
 }
 
 fn ksw_ll_i16_scalar(
@@ -203,49 +203,110 @@ fn ksw_ll_i16_scalar(
     mat: &[i8],
     gapo: i32,
     gape: i32,
-) -> (i32, i32, i32) {
-    let qlen = query.len();
-    let tlen = target.len();
-    if qlen == 0 || tlen == 0 {
-        return (0, -1, -1);
+) -> Result<(i32, i32, i32), KswError> {
+    if query.is_empty() || target.is_empty() {
+        return Ok((0, -1, -1));
     }
-    let m_u = m as usize;
-    let gapoe = gapo + gape;
-    let mut h = vec![0i32; qlen];
-    let mut e = vec![0i32; qlen];
-    let mut gmax = 0i32;
-    let mut qe = -1i32;
-    let mut te = -1i32;
 
-    for i in 0..tlen {
-        let ti = target[i] as usize;
-        let mut f = 0i32;
-        let mut h_prev = 0i32;
-        let mut imax = 0i32;
-        for j in 0..qlen {
-            let sc = mat[ti * m_u + query[j] as usize] as i32;
-            let h_new = (h_prev + sc).max(e[j]).max(f).max(0);
-            h_prev = h[j];
-            h[j] = h_new;
-            let h_gap = (h_new - gapoe).max(0);
-            e[j] = (e[j] - gape).max(h_gap);
-            f = (f - gape).max(h_gap);
-            if h_new > imax {
-                imax = h_new;
+    // Use the same eight-lane stripes as the SSE2 kernel, including the
+    // padding lanes that participate in the final endpoint scan.
+    let m = m as usize;
+    let slen = query.len().div_ceil(8);
+    let n_profile = m * slen;
+    let total = n_profile + 4 * slen;
+    let mut scratch = Vec::new();
+    scratch
+        .try_reserve_exact(total)
+        .map_err(|_| KswError::Length)?;
+    scratch.resize(total, [0i16; 8]);
+    let (profile, rest) = scratch.split_at_mut(n_profile);
+    let (mut h0, rest) = rest.split_at_mut(slen);
+    let (mut h1, rest) = rest.split_at_mut(slen);
+    let (e, best_row) = rest.split_at_mut(slen);
+    for (scores, stripes) in mat.chunks_exact(m).zip(profile.chunks_exact_mut(slen)) {
+        for (i, stripe) in stripes.iter_mut().enumerate() {
+            for (lane, score) in stripe.iter_mut().enumerate() {
+                *score = query
+                    .get(i + lane * slen)
+                    .map_or(-1, |&base| i16::from(scores[usize::from(base)]));
             }
         }
-        if imax >= gmax {
-            gmax = imax;
-            te = i as i32;
-            for j in (0..qlen).rev() {
-                if h[j] == gmax {
-                    qe = j as i32;
-                    break;
+    }
+
+    let gapoe = (gapo + gape) as u16;
+    let gape = gape as u16;
+    let shift = |mut stripe: [i16; 8]| {
+        stripe.copy_within(..7, 1);
+        stripe[0] = 0;
+        stripe
+    };
+    let subtract = |score: i16, penalty| (score as u16).saturating_sub(penalty) as i16;
+    let mut gmax = 0i16;
+    let mut te = -1i32;
+
+    for (i, &base) in target.iter().enumerate() {
+        let start = usize::from(base) * slen;
+        let mut f = [0; 8];
+        let mut max = [0; 8];
+        let mut h = shift(h0[slen - 1]);
+        for (((scores, previous), next), gaps) in profile[start..start + slen]
+            .iter()
+            .zip(h0.iter())
+            .zip(h1.iter_mut())
+            .zip(e.iter_mut())
+        {
+            for lane in 0..8 {
+                let score = h[lane]
+                    .saturating_add(scores[lane])
+                    .max(gaps[lane])
+                    .max(f[lane]);
+                next[lane] = score;
+                max[lane] = max[lane].max(score);
+                let opened = subtract(score, gapoe);
+                gaps[lane] = subtract(gaps[lane], gape).max(opened);
+                f[lane] = subtract(f[lane], gape).max(opened);
+            }
+            h = *previous;
+        }
+
+        // Carry horizontal gaps across stripe lanes. C stops when every lane
+        // can open a gap at least as good as the one being carried.
+        'lazy_f: for _ in 0..8 {
+            f = shift(f);
+            for next in h1.iter_mut() {
+                let mut carry = false;
+                for lane in 0..8 {
+                    next[lane] = next[lane].max(f[lane]);
+                    f[lane] = subtract(f[lane], gape);
+                    carry |= f[lane] > subtract(next[lane], gapoe);
+                }
+                if !carry {
+                    break 'lazy_f;
                 }
             }
         }
+
+        let imax = max.into_iter().max().unwrap_or(0);
+        if imax >= gmax {
+            gmax = imax;
+            te = i as i32;
+            best_row.copy_from_slice(h1);
+        }
+        std::mem::swap(&mut h0, &mut h1);
     }
-    (gmax, qe, te)
+
+    let qe = best_row
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(stripe, scores)| {
+            scores
+                .iter()
+                .rposition(|&score| score == gmax)
+                .map(|lane| (stripe + lane * slen) as i32)
+        })
+        .unwrap_or(-1);
+    Ok((i32::from(gmax), qe, te))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -395,6 +456,18 @@ pub(crate) fn push_cigar_fn(cigar: &mut Vec<u32>, op: u32, len: i32) {
     cigar.push((len as u32) << 4 | op);
 }
 
+#[inline]
+pub(super) fn exceeds_zdrop(max: i32, score: i32, zdrop: i32, off_diagonal: i32, e: i8) -> bool {
+    zdrop >= 0
+        && i64::from(max) - i64::from(score)
+            > i64::from(zdrop) + i64::from(off_diagonal) * i64::from(e)
+}
+
+#[inline]
+pub(super) fn query_end_wins(ez: &KswResult, end_bonus: i32) -> bool {
+    ez.mqe_t >= 0 && i64::from(ez.mqe) + i64::from(end_bonus) > i64::from(ez.max)
+}
+
 /// Apply Z-drop check. Returns true if alignment should be terminated.
 fn apply_zdrop(ez: &mut KswResult, h: i32, i: i32, j: i32, zdrop: i32, e: i8) -> bool {
     let r = i + j;
@@ -407,7 +480,7 @@ fn apply_zdrop(ez: &mut KswResult, h: i32, i: i32, j: i32, zdrop: i32, e: i8) ->
         let tl = t - ez.max_t;
         let ql = (r - t) - ez.max_q;
         let l = (tl - ql).abs();
-        if zdrop >= 0 && ez.max - h > zdrop + l * e as i32 {
+        if exceeds_zdrop(ez.max, h, zdrop, l, e) {
             ez.zdropped = true;
             return true;
         }
@@ -415,15 +488,389 @@ fn apply_zdrop(ez: &mut KswResult, h: i32, i: i32, j: i32, zdrop: i32, e: i8) ->
     false
 }
 
-// C's extz2/extd2 stop at the first empty anti-diagonal. In row order,
-// visit only rows with a column in the band and also detect an unreachable
-// last column when the target is longer. At width zero, anti-diagonal 1
-// is already empty, so only the first cell is reachable.
-fn scalar_band(qlen: i32, tlen: i32, w: i32) -> (i32, bool) {
-    if w == 0 {
-        return (1, qlen != 1 || tlen != 1);
+#[inline]
+fn prefer_gap(candidate: i32, current: i32, right: bool) -> bool {
+    candidate > current || (right && candidate == current)
+}
+
+#[derive(Clone, Copy)]
+struct ExtensionCell {
+    u: i8,
+    v: i8,
+    x: i8,
+    y: i8,
+    x2: i8,
+    y2: i8,
+}
+
+/// Scalar translation of the SIMD difference recurrence. Padded lanes are
+/// evaluated because they can become boundary state on the next diagonal.
+#[allow(clippy::too_many_arguments)]
+fn extend_scalar<const DUAL: bool>(
+    query: &[u8],
+    target: &[u8],
+    m: usize,
+    mat: &[i8],
+    (mut q, mut e): (i8, i8),
+    (mut q2, mut e2): (i8, i8),
+    w: i32,
+    zdrop: i32,
+    end_bonus: i32,
+    flag: KswFlags,
+) -> Result<KswResult, KswError> {
+    let mut ez = KswResult::new();
+    if query.is_empty() || target.is_empty() {
+        return Ok(ez);
     }
-    (qlen.min(tlen.saturating_add(w)), (qlen - tlen).abs() > w)
+    let qlen = query.len() as i32;
+    let tlen = target.len() as i32;
+    let max_len = qlen.max(tlen);
+    let w = if w < 0 { max_len } else { w.min(max_len) };
+    let gap_sum = |open, extend| i32::from(open) + i32::from(extend);
+    if DUAL && gap_sum(q2, e2) < gap_sum(q, e) {
+        std::mem::swap(&mut q, &mut q2);
+        std::mem::swap(&mut e, &mut e2);
+    }
+    let qe = gap_sum(q, e);
+    let qe_second = gap_sum(q2, e2);
+    let min_score = mat[..m * m].iter().copied().min().unwrap_or(0);
+    if -i32::from(min_score) > 2 * qe {
+        return Ok(ez);
+    }
+    let (long_threshold, long_diff) = if DUAL {
+        let step = i32::from(e) - i32::from(e2);
+        let open_diff = i32::from(q2) - i32::from(q);
+        let mut threshold = if step == 0 { 0 } else { open_diff / step - 1 };
+        if qe_second + threshold * i32::from(e2) > qe + threshold * i32::from(e) {
+            threshold += 1;
+        }
+        (
+            threshold,
+            (threshold * step - open_diff - i32::from(e2)) as i8,
+        )
+    } else {
+        (0, 0)
+    };
+    let boundary = if DUAL { (-qe) as i8 } else { 0 };
+    let boundary_second = (-qe_second) as i8;
+    let initial = ExtensionCell {
+        u: boundary,
+        v: boundary,
+        x: boundary,
+        y: boundary,
+        x2: boundary_second,
+        y2: boundary_second,
+    };
+    let leading_delta = |r| {
+        if r == 0 {
+            boundary
+        } else if !DUAL {
+            q
+        } else if r < long_threshold {
+            -e
+        } else if r == long_threshold {
+            long_diff
+        } else {
+            -e2
+        }
+    };
+    let with_cigar = !flag.contains(KswFlags::SCORE_ONLY);
+    let approx = flag.contains(KswFlags::APPROX_MAX);
+    let right = with_cigar && flag.contains(KswFlags::RIGHT);
+    let generic = flag.contains(KswFlags::GENERIC_SC);
+    let wildcard_score = match mat[m * m - 1] {
+        0 if DUAL => -e2,
+        0 => -e,
+        score => score,
+    };
+    let max_single_score = (i32::from(mat[0]) + 2 * qe) as u8;
+    let padded = target.len().next_multiple_of(16);
+    let n_diagonals = qlen + tlen - 1;
+    let row_width = (qlen.min(tlen).min(w + 1) as usize).next_multiple_of(16) + 16;
+    let mut trace = Vec::new();
+    let mut offsets = Vec::new();
+    if with_cigar && n_diagonals as usize > isize::MAX as usize / row_width {
+        return Err(KswError::Length);
+    }
+    let mut cells = vec![initial; padded];
+    let mut substitutions = vec![0i8; padded];
+    let mut h = if approx {
+        Vec::new()
+    } else {
+        vec![KSW_NEG_INF; padded]
+    };
+    let mut h0 = 0i32;
+    let mut h0_t = 0usize;
+    let mut previous_start = -1;
+    let mut previous_end = -1;
+    for r in 0..n_diagonals {
+        let first = 0.max(r - qlen + 1).max((r - w + 1) >> 1);
+        let last = (tlen - 1).min(r).min((r + w) >> 1);
+        if first > last {
+            ez.zdropped = true;
+            break;
+        }
+        let start = first / 16 * 16;
+        let end = (last / 16 + 1) * 16 - 1;
+        let mut left = if start > 0 && (previous_start..=previous_end).contains(&(start - 1)) {
+            cells[(start - 1) as usize]
+        } else {
+            initial
+        };
+        if start == 0 {
+            left.v = leading_delta(r);
+        }
+        if end >= r {
+            cells[r as usize].y = boundary;
+            cells[r as usize].u = leading_delta(r);
+            if DUAL {
+                cells[r as usize].y2 = boundary_second;
+            }
+        }
+        let bases = target[first as usize..=last as usize].iter().zip(
+            query[(r - last) as usize..=(r - first) as usize]
+                .iter()
+                .rev(),
+        );
+        let scores = &mut substitutions[first as usize..=last as usize];
+        if generic {
+            for (score, (&a, &b)) in scores.iter_mut().zip(bases) {
+                *score = mat[usize::from(a) * m + usize::from(b)];
+            }
+        } else {
+            let wildcard = (m - 1) as u8;
+            let match_score = mat[0];
+            let mismatch_score = mat[1];
+            let score_pair = |a, b| {
+                if a == wildcard || b == wildcard {
+                    wildcard_score
+                } else if a == b {
+                    match_score
+                } else {
+                    mismatch_score
+                }
+            };
+            for (score, (&a, &b)) in scores.iter_mut().zip(bases) {
+                *score = score_pair(a, b);
+            }
+            // Fast scoring writes 16 lanes starting at the first valid cell.
+            let stop = (first + ((last - first) / 16 + 1) * 16).min(padded as i32);
+            for t in (last + 1)..stop {
+                let a = target.get(t as usize).copied().unwrap_or(0);
+                let b = query.get((r - t) as usize).copied().unwrap_or(0);
+                substitutions[t as usize] = score_pair(a, b);
+            }
+        }
+        let trace_start = trace.len();
+        if with_cigar {
+            offsets.push((start, end, trace_start));
+            trace.resize(trace_start + (end - start + 1) as usize, 0u8);
+        }
+        let padded_row = start as usize..=end as usize;
+        let row_cells = &mut cells[padded_row.clone()];
+        let row_scores = &substitutions[padded_row];
+        let mut row_trace = trace[trace_start..].iter_mut();
+        for (cell, &score) in row_cells.iter_mut().zip(row_scores) {
+            let above = *cell;
+            let a = left.x.wrapping_add(left.v);
+            let b = above.y.wrapping_add(above.u);
+            let mut state = 0;
+            let mut z = score;
+            let a2 = left.x2.wrapping_add(left.v);
+            let b2 = above.y2.wrapping_add(above.u);
+            if DUAL {
+                for (i, score) in [a, b, a2, b2].into_iter().enumerate() {
+                    if prefer_gap(i32::from(score), i32::from(z), right) {
+                        state = i + 1;
+                        z = score;
+                    }
+                }
+                z = z.min(mat[0]);
+            } else {
+                z = z.wrapping_add((2 * qe) as i8);
+                if prefer_gap(i32::from(a), i32::from(z), right) {
+                    state = 1;
+                }
+                z = (z.max(0) as u8).max(a as u8) as i8;
+                if prefer_gap(i32::from(b), i32::from(z), right) {
+                    state = 2;
+                }
+                z = (z as u8).max(b as u8).min(max_single_score) as i8;
+            }
+            let short = z.wrapping_sub(q);
+            let long = z.wrapping_sub(q2);
+            let advance = |score: i8, threshold: i8, baseline: i8, bit: usize| {
+                let delta = score.wrapping_sub(threshold);
+                let continuation = usize::from(delta > 0 || (right && delta == 0)) << bit;
+                (delta.max(0).wrapping_add(baseline), continuation)
+            };
+            let (x, x_bit) = advance(a, short, boundary, 3);
+            let (y, y_bit) = advance(b, short, boundary, 4);
+            let (x2, x2_bit) = advance(a2, long, boundary_second, 5);
+            let (y2, y2_bit) = advance(b2, long, boundary_second, 6);
+            *cell = ExtensionCell {
+                u: z.wrapping_sub(left.v),
+                v: z.wrapping_sub(above.u),
+                x,
+                y,
+                x2,
+                y2,
+            };
+            if let Some(direction) = row_trace.next() {
+                *direction = if DUAL {
+                    (state | x_bit | y_bit | x2_bit | y2_bit) as u8
+                } else {
+                    (state | x_bit | y_bit) as u8
+                };
+            }
+            left = above;
+        }
+        let u_delta = |t: usize| {
+            if DUAL {
+                i32::from(cells[t].u)
+            } else {
+                i32::from(cells[t].u as u8) - qe
+            }
+        };
+        let v_delta = |t: usize| {
+            if DUAL {
+                i32::from(cells[t].v)
+            } else {
+                i32::from(cells[t].v as u8) - qe
+            }
+        };
+        let drop_extend = if DUAL { e2 } else { e };
+        let (first, last) = (first as usize, last as usize);
+        if approx {
+            if r == 0 {
+                h0 = v_delta(0) - qe;
+            } else if h0_t < first || (h0_t < last && u_delta(h0_t + 1) >= v_delta(h0_t)) {
+                h0_t += 1;
+                h0 = h0.wrapping_add(u_delta(h0_t));
+            } else {
+                h0 = h0.wrapping_add(v_delta(h0_t));
+            }
+            if (DUAL || r > 0)
+                && flag.contains(KswFlags::APPROX_DROP)
+                && ksw_apply_zdrop_rot(&mut ez, h0, r, h0_t as i32, zdrop, drop_extend)
+            {
+                break;
+            }
+        } else {
+            h[last] = if r == 0 {
+                v_delta(0) - qe
+            } else if last > 0 {
+                h[last - 1].wrapping_add(u_delta(last))
+            } else {
+                h[last].wrapping_add(v_delta(last))
+            };
+            let mut max_t = last;
+            let mut max_h = h[last];
+            // C gives the last lane priority, then reduces its four SIMD
+            // lanes in order, then considers the remaining scalar columns.
+            let vector_end = first + (last - first) / 4 * 4;
+            let row = &mut h[first..last];
+            for (score, cell) in row.iter_mut().zip(&cells[first..last]) {
+                let delta = if DUAL {
+                    i32::from(cell.v)
+                } else {
+                    i32::from(cell.v as u8) - qe
+                };
+                *score = score.wrapping_add(delta);
+            }
+            let vector_len = vector_end - first;
+            let mut lane_h = [max_h; 4];
+            let mut lane_t = [last; 4];
+            for (chunk, values) in row[..vector_len].chunks_exact(4).enumerate() {
+                for (lane, &value) in values.iter().enumerate() {
+                    if value > lane_h[lane] {
+                        lane_h[lane] = value;
+                        lane_t[lane] = first + chunk * 4 + lane;
+                    }
+                }
+            }
+            for (value, t) in lane_h.into_iter().zip(lane_t) {
+                if value > max_h {
+                    max_h = value;
+                    max_t = t;
+                }
+            }
+            for (t, &value) in (vector_end..).zip(&row[vector_len..]) {
+                if value > max_h {
+                    max_h = value;
+                    max_t = t;
+                }
+            }
+            if last == target.len() - 1 && h[last] > ez.mte {
+                ez.mte = h[last];
+                ez.mte_q = r - last as i32;
+            }
+            if r - first as i32 == qlen - 1 && h[first] > ez.mqe {
+                ez.mqe = h[first];
+                ez.mqe_t = first as i32;
+            }
+            if ksw_apply_zdrop_rot(&mut ez, max_h, r, max_t as i32, zdrop, drop_extend) {
+                break;
+            }
+        }
+        if r == n_diagonals - 1 {
+            ez.score = if approx { h0 } else { h[last] };
+        }
+        previous_start = start;
+        previous_end = end;
+    }
+    if with_cigar {
+        let extension = flag.contains(KswFlags::EXTZ_ONLY);
+        let (mut t, mut q) = if !ez.zdropped && !extension {
+            (tlen - 1, qlen - 1)
+        } else if !ez.zdropped && query_end_wins(&ez, end_bonus) {
+            ez.reach_end = true;
+            (ez.mqe_t, qlen - 1)
+        } else {
+            (ez.max_t, ez.max_q)
+        };
+        if t >= 0 && q >= 0 {
+            let mut state = 0u8;
+            while t >= 0 && q >= 0 {
+                let (start, end, offset) = offsets[(t + q) as usize];
+                if t < start {
+                    state = 2;
+                } else if t > end {
+                    state = 1;
+                } else {
+                    let direction = trace[offset + (t - start) as usize];
+                    if state == 0 || direction & (1 << (state + 2)) == 0 {
+                        state = direction & 7;
+                    }
+                }
+                match state {
+                    0 => {
+                        push_cigar_fn(&mut ez.cigar, 0, 1);
+                        t -= 1;
+                        q -= 1;
+                    }
+                    1 | 3 => {
+                        push_cigar_fn(&mut ez.cigar, 2, 1);
+                        t -= 1;
+                    }
+                    _ => {
+                        push_cigar_fn(&mut ez.cigar, 1, 1);
+                        q -= 1;
+                    }
+                }
+            }
+            if t >= 0 {
+                push_cigar_fn(&mut ez.cigar, 2, t + 1);
+            }
+            if q >= 0 {
+                push_cigar_fn(&mut ez.cigar, 1, q + 1);
+            }
+            if !flag.contains(KswFlags::REV_CIGAR) {
+                ez.cigar.reverse();
+            }
+        }
+    }
+    Ok(ez)
 }
 
 /// Scalar banded NW-like extension with a single affine gap penalty; Rust port
@@ -476,225 +923,18 @@ pub fn try_ksw_extz2(
     if q < 0 || e < 0 {
         return Err(KswError::Gap);
     }
-    let qlen = query.len() as i32;
-    let tlen = target.len() as i32;
-    let mut ez = KswResult::new();
-
-    if qlen <= 0 || tlen <= 0 {
-        return Ok(ez);
-    }
-
-    let with_cigar = !flag.contains(KswFlags::SCORE_ONLY);
-    let w = if w < 0 { qlen.max(tlen) } else { w };
-    let m_u = m as usize;
-
-    // DP arrays
-    let mut h_cur = vec![KSW_NEG_INF; tlen as usize + 1];
-    let mut h_prv = vec![KSW_NEG_INF; tlen as usize + 1];
-    let mut e_arr = vec![KSW_NEG_INF; tlen as usize + 1]; // gap in target (deletion)
-
-    // Backtrack matrix (if needed)
-    let mut bt: Vec<Vec<u8>> = if with_cigar {
-        vec![vec![0u8; tlen as usize]; qlen as usize]
-    } else {
-        Vec::new()
-    };
-
-    let qe = q as i32 + e as i32;
-
-    // Precompute scoring row for this query base
-    let e_i32 = e as i32;
-    let is_extz = flag.contains(KswFlags::EXTZ_ONLY);
-    let last_col = (tlen - 1) as usize;
-    let last_row = qlen - 1;
-
-    let (rows, exhausted) = scalar_band(qlen, tlen, w);
-    // A dropped traceback needs the peak even when score-based Z-drop is off.
-    let track_max = (zdrop >= 0 || exhausted) && !flag.contains(KswFlags::APPROX_MAX);
-    for i in 0..rows {
-        let iu = i as usize;
-        let qi = query[iu] as usize;
-        let qi_row = qi * m_u; // precompute row offset
-
-        let j_st = if i > w { (i - w) as usize } else { 0 };
-        let j_en = ((i as i64 + w as i64 + 1) as usize).min(tlen as usize);
-
-        let mut f = KSW_NEG_INF;
-        let mut row_max = KSW_NEG_INF;
-        let mut row_max_j = j_st;
-
-        // SAFETY: check_inputs bounds the matrix offset. The loop limits
-        // bound both the target and each scratch array.
-        unsafe {
-            let h_prv_ptr = h_prv.as_ptr();
-            let h_cur_ptr = h_cur.as_mut_ptr();
-            let e_ptr = e_arr.as_mut_ptr();
-            let target_ptr = target.as_ptr();
-            let mat_ptr = mat.as_ptr();
-
-            for j in j_st..j_en {
-                let tj = *target_ptr.add(j) as usize;
-                let sc = *mat_ptr.add(qi_row + tj) as i32;
-
-                // Diagonal
-                let diag = if j > 0 && i > 0 {
-                    let prev = *h_prv_ptr.add(j - 1);
-                    prev + sc
-                } else if i == 0 && j == 0 {
-                    sc
-                } else {
-                    KSW_NEG_INF
-                };
-
-                // E state (deletion)
-                let e_old = *e_ptr.add(j);
-                let hp = *h_prv_ptr.add(j);
-                let e_new = (e_old - e_i32).max(hp - qe);
-                *e_ptr.add(j) = e_new;
-
-                // F state (insertion)
-                let f_new = (f - e_i32).max(if j > 0 {
-                    *h_cur_ptr.add(j - 1) - qe
-                } else {
-                    KSW_NEG_INF
-                });
-                f = f_new;
-
-                // H = max(diag, E, F)
-                let mut h = diag.max(e_new).max(f_new);
-                if is_extz && h < 0 {
-                    h = 0;
-                }
-                *h_cur_ptr.add(j) = h;
-
-                if h > row_max {
-                    row_max = h;
-                    row_max_j = j;
-                }
-
-                // Backtrack: bits 0-2 = state (0=H/diag, 1=E/del, 2=F/ins)
-                // bit 3 (0x08) = E continuation, bit 4 (0x10) = F continuation
-                if with_cigar {
-                    let e_ext = e_old - e_i32;
-                    let _f_ext = f - e_i32; // f before update was f_new, f_ext is old f - e
-                    let bt_val = if h == diag {
-                        0u8
-                    } else if h == e_new {
-                        1u8 | if e_new == e_ext { 0x08 } else { 0 }
-                    } else {
-                        // For F continuation: check if f_new came from extension
-                        let _f_was_ext = f_new == (f_new + e_i32) - e_i32; // always true, use prev f
-                        2u8 | if j > 0 && f_new != (*h_cur_ptr.add(j - 1) - qe) {
-                            0x10
-                        } else {
-                            0
-                        }
-                    };
-                    bt[iu][j] = bt_val;
-                }
-
-                if j == last_col && h > ez.mte {
-                    ez.mte = h;
-                    ez.mte_q = i;
-                }
-            }
-        }
-        if i == last_row {
-            for j in j_st..j_en {
-                if h_cur[j] > ez.mqe {
-                    ez.mqe = h_cur[j];
-                    ez.mqe_t = j as i32;
-                }
-            }
-        }
-
-        if track_max && row_max > KSW_NEG_INF / 2 {
-            if apply_zdrop(&mut ez, row_max, row_max_j as i32, i, zdrop, e) {
-                break;
-            }
-        }
-
-        std::mem::swap(&mut h_cur, &mut h_prv);
-        h_cur[j_st..j_en].fill(KSW_NEG_INF);
-    }
-    ez.zdropped |= exhausted;
-
-    // Compute final score for full alignment (non-extension)
-    if !is_extz && qlen > 0 && tlen > 0 {
-        if ez.mqe > KSW_NEG_INF / 2 && ez.mqe_t == tlen - 1 {
-            ez.score = ez.mqe;
-        } else if ez.mte > KSW_NEG_INF / 2 && ez.mte_q == qlen - 1 {
-            ez.score = ez.mte;
-        }
-    }
-
-    // Backtrace start — generate CIGAR even for zdropped
-    if with_cigar {
-        let (end_i, end_j) = if !ez.zdropped && !is_extz {
-            (qlen - 1, tlen - 1)
-        } else if !ez.zdropped && is_extz && ez.mqe + end_bonus > ez.max {
-            ez.reach_end = true;
-            (qlen - 1, ez.mqe_t)
-        } else if ez.max_t >= 0 && ez.max_q >= 0 {
-            (ez.max_q.max(0), ez.max_t.max(0))
-        } else {
-            (-1, -1)
-        };
-
-        if end_i >= 0 && end_j >= 0 {
-            let mut i = end_i;
-            let mut j = end_j;
-            let mut cigar = Vec::new();
-            let mut state = 0u8;
-
-            while i >= 0 && j >= 0 {
-                let iu = i as usize;
-                let ju = j as usize;
-                if iu >= bt.len() || ju >= bt[0].len() {
-                    break;
-                }
-                let tmp = bt[iu][ju];
-                if state == 0 {
-                    state = tmp & 7;
-                } else if (tmp >> (state + 2)) & 1 == 0 {
-                    state = 0;
-                }
-                if state == 0 {
-                    state = tmp & 7;
-                }
-
-                match state {
-                    // i=query, j=target: state 1 = E (query gap) = I, state 2 = F (target gap) = D
-                    0 => {
-                        push_cigar_fn(&mut cigar, 0, 1);
-                        i -= 1;
-                        j -= 1;
-                    }
-                    1 => {
-                        push_cigar_fn(&mut cigar, 1, 1);
-                        i -= 1;
-                    }
-                    _ => {
-                        push_cigar_fn(&mut cigar, 2, 1);
-                        j -= 1;
-                    }
-                }
-            }
-            if i >= 0 {
-                push_cigar_fn(&mut cigar, 1, i + 1);
-            }
-            if j >= 0 {
-                push_cigar_fn(&mut cigar, 2, j + 1);
-            }
-            // Reverse CIGAR unless REV_CIGAR flag
-            if !flag.contains(KswFlags::REV_CIGAR) {
-                cigar.reverse();
-            }
-            ez.cigar = cigar;
-        }
-    }
-
-    Ok(ez)
+    extend_scalar::<false>(
+        query,
+        target,
+        m as usize,
+        mat,
+        (q, e),
+        (0, 0),
+        w,
+        zdrop,
+        end_bonus,
+        flag,
+    )
 }
 
 /// Scalar banded NW-like extension with a dual affine gap penalty; Rust port
@@ -757,223 +997,21 @@ pub fn try_ksw_extd2(
     if q < 0 || e < 0 || q2 < 0 || e2 < 0 {
         return Err(KswError::Gap);
     }
-    let qlen = query.len() as i32;
-    let tlen = target.len() as i32;
-    let mut ez = KswResult::new();
-
-    if qlen <= 0 || tlen <= 0 {
-        return Ok(ez);
-    }
-
-    let with_cigar = !flag.contains(KswFlags::SCORE_ONLY);
-    let w = if w < 0 { qlen.max(tlen) } else { w };
-    let m_u = m as usize;
-    let qe1 = q as i32 + e as i32;
-    let qe2 = q2 as i32 + e2 as i32;
-
-    let mut h_cur = vec![KSW_NEG_INF; tlen as usize + 1];
-    let mut h_prv = vec![KSW_NEG_INF; tlen as usize + 1];
-    let mut e1_arr = vec![KSW_NEG_INF; tlen as usize + 1];
-    let mut e2_arr = vec![KSW_NEG_INF; tlen as usize + 1];
-
-    let mut bt: Vec<Vec<u8>> = if with_cigar {
-        vec![vec![0u8; tlen as usize]; qlen as usize]
-    } else {
-        Vec::new()
-    };
-
-    let (rows, exhausted) = scalar_band(qlen, tlen, w);
-    let track_max = (zdrop >= 0 || exhausted) && !flag.contains(KswFlags::APPROX_MAX);
-    for i in 0..rows {
-        let iu = i as usize;
-        let qi = query[iu] as usize;
-        let j_st = if i > w { (i - w) as usize } else { 0 };
-        let j_en = ((i as i64 + w as i64 + 1) as usize).min(tlen as usize);
-        let mut f1 = KSW_NEG_INF;
-        let mut f2 = KSW_NEG_INF;
-
-        for j in j_st..j_en {
-            let tj = target[j] as usize;
-            let diag = if i == 0 && j == 0 {
-                mat[qi * m_u + tj] as i32
-            } else if i > 0 && j > 0 && h_prv[j - 1] > KSW_NEG_INF / 2 {
-                h_prv[j - 1] + mat[qi * m_u + tj] as i32
-            } else {
-                KSW_NEG_INF
-            };
-
-            // E states (deletion)
-            let e1_ext = if e1_arr[j] > KSW_NEG_INF / 2 {
-                e1_arr[j] - e as i32
-            } else {
-                KSW_NEG_INF
-            };
-            let e1_open = if h_prv[j] > KSW_NEG_INF / 2 {
-                h_prv[j] - qe1
-            } else {
-                KSW_NEG_INF
-            };
-            e1_arr[j] = e1_ext.max(e1_open);
-
-            let e2_ext = if e2_arr[j] > KSW_NEG_INF / 2 {
-                e2_arr[j] - e2 as i32
-            } else {
-                KSW_NEG_INF
-            };
-            let e2_open = if h_prv[j] > KSW_NEG_INF / 2 {
-                h_prv[j] - qe2
-            } else {
-                KSW_NEG_INF
-            };
-            e2_arr[j] = e2_ext.max(e2_open);
-
-            // F states (insertion)
-            let f1_ext = if f1 > KSW_NEG_INF / 2 {
-                f1 - e as i32
-            } else {
-                KSW_NEG_INF
-            };
-            let f1_open = if j > 0 && h_cur[j - 1] > KSW_NEG_INF / 2 {
-                h_cur[j - 1] - qe1
-            } else {
-                KSW_NEG_INF
-            };
-            f1 = f1_ext.max(f1_open);
-
-            let f2_ext = if f2 > KSW_NEG_INF / 2 {
-                f2 - e2 as i32
-            } else {
-                KSW_NEG_INF
-            };
-            let f2_open = if j > 0 && h_cur[j - 1] > KSW_NEG_INF / 2 {
-                h_cur[j - 1] - qe2
-            } else {
-                KSW_NEG_INF
-            };
-            f2 = f2_ext.max(f2_open);
-
-            let h = diag.max(e1_arr[j]).max(e2_arr[j]).max(f1).max(f2);
-            h_cur[j] = h;
-
-            if with_cigar {
-                let bt_val = if h == diag {
-                    0u8
-                } else if h == e1_arr[j] {
-                    1 | if e1_arr[j] == e1_ext { 0x08 } else { 0 }
-                } else if h == f1 {
-                    2 | if f1 == f1_ext { 0x10 } else { 0 }
-                } else if h == e2_arr[j] {
-                    3 | if e2_arr[j] == e2_ext { 0x20 } else { 0 }
-                } else {
-                    4 | if f2 == f2_ext { 0x40 } else { 0 }
-                };
-                bt[iu][j] = bt_val;
-            }
-
-            if j as i32 == tlen - 1 && h > ez.mte {
-                ez.mte = h;
-                ez.mte_q = i;
-            }
-            if i == qlen - 1 && h > ez.mqe {
-                ez.mqe = h;
-                ez.mqe_t = j as i32;
-            }
-        }
-
-        if track_max {
-            let best_j = (j_st..j_en).max_by_key(|&j| h_cur[j]).unwrap_or(j_st);
-            if h_cur[best_j] > KSW_NEG_INF / 2 {
-                if apply_zdrop(&mut ez, h_cur[best_j], best_j as i32, i, zdrop, e2) {
-                    break;
-                }
-            }
-        }
-
-        std::mem::swap(&mut h_cur, &mut h_prv);
-        h_cur.iter_mut().for_each(|x| *x = KSW_NEG_INF);
-    }
-    ez.zdropped |= exhausted;
-
-    // Score: for non-extension, score = H[qlen-1][tlen-1].
-    // For extension, score is the max along the last query row (mqe) or last target col (mte).
-    let is_extz = flag.contains(KswFlags::EXTZ_ONLY);
-    if !is_extz {
-        // Full alignment: the score at (qlen-1, tlen-1) was tracked via mqe/mte
-        if ez.mqe > KSW_NEG_INF / 2 && ez.mqe_t == tlen - 1 {
-            ez.score = ez.mqe;
-        } else if ez.mte > KSW_NEG_INF / 2 && ez.mte_q == qlen - 1 {
-            ez.score = ez.mte;
-        }
-    }
-
-    // Backtrace start — generate CIGAR even for zdropped (matching C SIMD behavior)
-    if with_cigar {
-        let (end_i, end_j) = if !ez.zdropped && !is_extz {
-            (qlen - 1, tlen - 1)
-        } else if !ez.zdropped && is_extz && ez.mqe + end_bonus > ez.max {
-            ez.reach_end = true;
-            (qlen - 1, ez.mqe_t)
-        } else if ez.max_t >= 0 && ez.max_q >= 0 {
-            (ez.max_q.max(0), ez.max_t.max(0))
-        } else {
-            (-1, -1)
-        };
-
-        if end_i >= 0 && end_j >= 0 {
-            let mut i = end_i;
-            let mut j = end_j;
-            let mut cigar = Vec::new();
-            let mut state = 0u8;
-
-            while i >= 0 && j >= 0 {
-                let iu = i as usize;
-                let ju = j as usize;
-                if iu >= bt.len() || ju >= bt[0].len() {
-                    break;
-                }
-                let tmp = bt[iu][ju];
-                if state == 0 {
-                    state = tmp & 7;
-                } else if (tmp >> (state + 2)) & 1 == 0 {
-                    state = 0;
-                }
-                if state == 0 {
-                    state = tmp & 7;
-                }
-                // i=query, j=target: state 1/3 = E (query gap) = I, state 2/4 = F (target gap) = D
-                match state {
-                    0 => {
-                        push_cigar_fn(&mut cigar, 0, 1);
-                        i -= 1;
-                        j -= 1;
-                    }
-                    1 | 3 => {
-                        push_cigar_fn(&mut cigar, 1, 1);
-                        i -= 1;
-                    }
-                    _ => {
-                        push_cigar_fn(&mut cigar, 2, 1);
-                        j -= 1;
-                    }
-                }
-            }
-            if i >= 0 {
-                push_cigar_fn(&mut cigar, 1, i + 1);
-            }
-            if j >= 0 {
-                push_cigar_fn(&mut cigar, 2, j + 1);
-            }
-            if !flag.contains(KswFlags::REV_CIGAR) {
-                cigar.reverse();
-            }
-            ez.cigar = cigar;
-        }
-    }
-
-    Ok(ez)
+    extend_scalar::<true>(
+        query,
+        target,
+        m as usize,
+        mat,
+        (q, e),
+        (q2, e2),
+        w,
+        zdrop,
+        end_bonus,
+        flag,
+    )
 }
 
-/// Scalar splice-aware extension alignment; partial Rust port of
+/// Banded scalar splice-aware extension alignment; partial Rust port of
 /// `ksw_exts2_sse` from `minimap2/ksw2_exts2_sse.c`. Ordinary affine
 /// insertion/deletion gaps use `(q, e)`, while long reference skips (introns)
 /// use `q2` plus donor/acceptor splice signal penalties.
@@ -1103,7 +1141,18 @@ pub fn try_ksw_exts2(
             let mut state = 0u8;
 
             if i > 0 && j > 0 {
-                let sc = mat[query[i - 1] as usize * m_u + target[j - 1] as usize] as i32;
+                let a = usize::from(target[j - 1]);
+                let b = usize::from(query[i - 1]);
+                let sc = if flag.contains(KswFlags::GENERIC_SC) {
+                    mat[a * m_u + b]
+                } else if a == m_u - 1 || b == m_u - 1 {
+                    match mat[m_u * m_u - 1] {
+                        0 => -e,
+                        score => score,
+                    }
+                } else {
+                    mat[usize::from(a != b)]
+                } as i32;
                 let diag = h[idx(i - 1, j - 1)] + sc;
                 if diag > best {
                     best = diag;
@@ -1186,7 +1235,7 @@ pub fn try_ksw_exts2(
             }
         }
 
-        if zdrop >= 0 && !flag.contains(KswFlags::APPROX_MAX) {
+        if !flag.contains(KswFlags::APPROX_MAX) {
             let row_best_j = (j_st..=j_en).max_by_key(|&j| h[idx(i, j)]).unwrap_or(j_st);
             let row_best = h[idx(i, row_best_j)];
             if row_best > KSW_NEG_INF / 2
@@ -1209,7 +1258,7 @@ pub fn try_ksw_exts2(
     if with_cigar {
         let (mut i, mut j) = if !ez.zdropped && !is_extz {
             (qlen, tlen)
-        } else if !ez.zdropped && is_extz && ez.mqe + end_bonus > ez.max {
+        } else if !ez.zdropped && is_extz && query_end_wins(&ez, end_bonus) {
             ez.reach_end = true;
             (qlen, (ez.mqe_t + 1).max(0) as usize)
         } else if ez.max_q >= 0 && ez.max_t >= 0 {
@@ -1385,22 +1434,20 @@ pub fn try_ksw_exts2_rot(
     let _ = max_sc;
 
     // Build donor/acceptor exactly like minimap2/ksw2_exts2_sse.c.
-    let mut sp = [0i32; 4];
-    if flag.contains(KswFlags::SPLICE_CMPLX) {
-        let sp0 = [8, 15, 21, 30];
-        for i in 0..4 {
-            sp[i] = ((sp0[i] as f64) / 3.0 + 0.499) as i32;
-        }
+    let has_direction = flag.intersects(KswFlags::SPLICE_FOR | KswFlags::SPLICE_REV);
+    let sp = if !has_direction {
+        [0; 4]
+    } else if flag.contains(KswFlags::SPLICE_CMPLX) {
+        [3, 5, 7, 10]
     } else {
-        sp[0] = if flag.contains(KswFlags::SPLICE_FLANK) {
-            (noncan as i32) / 2
+        let noncan = i32::from(noncan);
+        let flank = if flag.contains(KswFlags::SPLICE_FLANK) {
+            noncan / 2
         } else {
             0
         };
-        sp[1] = noncan as i32;
-        sp[2] = noncan as i32;
-        sp[3] = noncan as i32;
-    }
+        [flank, noncan, noncan, noncan]
+    };
     let tlen_padded = ((tlen + 15) / 16) * 16;
     let n_anti = (qlen + tlen - 1) as usize;
     let max_bt = (qlen.min(tlen) as usize).saturating_mul(n_anti);
@@ -1433,6 +1480,8 @@ pub fn try_ksw_exts2_rot(
 
     let donor = &mut scratch.donor;
     let acceptor = &mut scratch.acceptor;
+    donor.fill((-sp[3]) as i8);
+    acceptor.fill((-sp[3]) as i8);
     if !flag.contains(KswFlags::REV_CIGAR) {
         for t in 0..target.len().saturating_sub(4) {
             let mut z = 3i32;
@@ -1544,7 +1593,7 @@ pub fn try_ksw_exts2_rot(
             acceptor[t] = if z < 0 { 0 } else { (-sp[z as usize]) as i8 };
         }
     }
-    if let Some(junc) = junc {
+    if let Some(junc) = junc.filter(|_| has_direction) {
         if flag.contains(KswFlags::SPLICE_SCORE) {
             let donor_val =
                 if flag.contains(KswFlags::SPLICE_FOR) == !flag.contains(KswFlags::REV_CIGAR) {
@@ -1647,9 +1696,6 @@ pub fn try_ksw_exts2_rot(
     let bt_row_starts = &mut scratch.bt_row_starts;
     let offs = &mut scratch.offs;
     let off_ends = &mut scratch.off_ends;
-    let query_ptr = query.as_ptr();
-    let target_ptr = target.as_ptr();
-    let mat_ptr = mat.as_ptr();
     let donor_ptr = donor.as_mut_ptr();
     let acceptor_ptr = acceptor.as_mut_ptr();
     let u_ptr = u.as_mut_ptr();
@@ -1657,7 +1703,6 @@ pub fn try_ksw_exts2_rot(
     let x_ptr = x.as_mut_ptr();
     let y_ptr = y.as_mut_ptr();
     let x2_ptr = x2.as_mut_ptr();
-    let s_ptr = s.as_mut_ptr();
     let h_ptr = h_arr.as_mut_ptr();
 
     let mut last_st: i32 = -1;
@@ -1715,37 +1760,28 @@ pub fn try_ksw_exts2_rot(
             };
         }
 
-        // Score lookup. Match C's non-GENERIC_SC SIMD path: if either base is
-        // the wildcard symbol (m-1), use sc_N (mat[m*m-1], except force -e
-        // when that matrix entry is zero). Only GENERIC_SC does the raw mat[]
-        // lookup for all symbols.
         let chunk_st = (st0 / 16) * 16;
-        let chunk_en_excl = ((en0 + 16) / 16) * 16; // exclusive upper bound
-        let chunk_en = chunk_en_excl - 1;
-        for t in chunk_st..=chunk_en {
-            // qr[qlen - 1 - (r - t)] is equivalent to query[r - t]; read the
-            // original query directly and avoid building a reversed copy per
-            // alignment call.
-            let q_pos = r - t;
-            let qb = if q_pos >= 0 && q_pos < qlen {
-                unsafe { *query_ptr.add(q_pos as usize) as usize }
-            } else {
-                0usize
-            };
-            let tb = if t >= 0 && t < tlen {
-                unsafe { *target_ptr.add(t as usize) as usize }
-            } else {
-                0usize
-            };
-            unsafe {
-                *s_ptr.add(t as usize) =
-                    if !flag.contains(KswFlags::GENERIC_SC) && (qb == wildcard || tb == wildcard) {
-                        sc_n
-                    } else {
-                        *mat_ptr.add(qb * m_u + tb) as i32
-                    };
+        let chunk_en = (en0 / 16 + 1) * 16 - 1;
+        if flag.contains(KswFlags::GENERIC_SC) {
+            for t in st0..=en0 {
+                let a = usize::from(target[t as usize]);
+                let b = usize::from(query[(r - t) as usize]);
+                s[t as usize] = i32::from(mat[a * m_u + b]);
+            }
+        } else {
+            let stop = (st0 + ((en0 - st0) / 16 + 1) * 16).min(tlen_padded);
+            for t in st0..stop {
+                let a = usize::from(target.get(t as usize).copied().unwrap_or(0));
+                let b = usize::from(query.get((r - t) as usize).copied().unwrap_or(0));
+                s[t as usize] = if a == wildcard || b == wildcard {
+                    sc_n
+                } else {
+                    i32::from(mat[usize::from(a != b)])
+                };
             }
         }
+
+        let s_ptr = s.as_ptr();
 
         // Per-row bt slot — one byte per t in [st0, en0].
         let row_len = (en0 - st0 + 1) as usize;
@@ -2053,7 +2089,7 @@ pub fn try_ksw_exts2_rot(
             }
             // Z-drop check. C ksw_exts2_sse.c:428 passes e=0 for the splice
             // DP (long-gap path uses e2=0 effectively).
-            if zdrop >= 0 && ksw_apply_zdrop_rot(&mut ez, max_h, r, max_t, zdrop, 0) {
+            if ksw_apply_zdrop_rot(&mut ez, max_h, r, max_t, zdrop, 0) {
                 break;
             }
             if r == qlen + tlen - 2 && en0 == tlen - 1 {
@@ -2151,7 +2187,7 @@ pub fn try_ksw_exts2_rot(
     if with_cigar {
         let (i0, j0) = if !ez.zdropped && !is_extz {
             (qlen - 1, tlen - 1)
-        } else if !ez.zdropped && is_extz && ez.mqe + end_bonus > ez.max {
+        } else if !ez.zdropped && is_extz && query_end_wins(&ez, end_bonus) {
             ez.reach_end = true;
             (qlen - 1, ez.mqe_t)
         } else if ez.max_q >= 0 && ez.max_t >= 0 {
@@ -2259,7 +2295,7 @@ fn ksw_apply_zdrop_rot(ez: &mut KswResult, h: i32, r: i32, t: i32, zdrop: i32, e
         let tl = t - ez.max_t;
         let ql = (r - t) - ez.max_q;
         let l = if tl > ql { tl - ql } else { ql - tl };
-        if zdrop >= 0 && (ez.max - h) > zdrop + l * (e as i32) {
+        if exceeds_zdrop(ez.max, h, zdrop, l, e) {
             ez.zdropped = true;
             return true;
         }
@@ -2267,14 +2303,15 @@ fn ksw_apply_zdrop_rot(ez: &mut KswResult, h: i32, r: i32, t: i32, zdrop: i32, e
     false
 }
 
-fn splice_default_penalty(noncan: i32, flag: KswFlags) -> i32 {
+pub(super) fn splice_default_penalty(noncan: i32, flag: KswFlags) -> i32 {
     // Mirrors C ksw2_exts2_sse.c lines 122-130: in CMPLX mode the default
     // splice penalty is sp[3] (= round(30/3) = 10); in non-CMPLX it's
     // noncan. C uses this value to memset the donor/acceptor arrays so
     // unscored positions still get a reasonable per-cell penalty.
-    if flag.contains(KswFlags::SPLICE_CMPLX) {
-        let sp0 = [8, 15, 21, 30];
-        ((sp0[3] as f64) / 3.0 + 0.499) as i32
+    if !flag.intersects(KswFlags::SPLICE_FOR | KswFlags::SPLICE_REV) {
+        0
+    } else if flag.contains(KswFlags::SPLICE_CMPLX) {
+        10
     } else {
         noncan
     }
@@ -2283,7 +2320,7 @@ fn splice_default_penalty(noncan: i32, flag: KswFlags) -> i32 {
 fn splice_donor_scores(target: &[u8], noncan: i32, flag: KswFlags) -> Vec<i32> {
     let default_pen = splice_default_penalty(noncan, flag);
     let mut scores = vec![-default_pen; target.len() + 1];
-    if noncan <= 0 {
+    if !flag.intersects(KswFlags::SPLICE_FOR | KswFlags::SPLICE_REV) || noncan <= 0 {
         scores.fill(0);
         return scores;
     }
@@ -2296,7 +2333,7 @@ fn splice_donor_scores(target: &[u8], noncan: i32, flag: KswFlags) -> Vec<i32> {
 fn splice_acceptor_scores(target: &[u8], noncan: i32, flag: KswFlags) -> Vec<i32> {
     let default_pen = splice_default_penalty(noncan, flag);
     let mut scores = vec![-default_pen; target.len() + 1];
-    if noncan <= 0 {
+    if !flag.intersects(KswFlags::SPLICE_FOR | KswFlags::SPLICE_REV) || noncan <= 0 {
         scores.fill(0);
         return scores;
     }
@@ -2504,6 +2541,118 @@ mod tests {
     }
 
     #[test]
+    fn leading_gap_peak_and_tie_breaks_match_ksw2() {
+        use crate::align::ksw2_simd::*;
+
+        let mat = make_mat();
+        let q = [0; 8];
+        let t = [1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let flags = KswFlags::empty();
+        for result in [
+            try_ksw_extz2(&q, &t, 5, &mat, 4, 2, -1, -1, 0, flags),
+            try_ksw_extd2(&q, &t, 5, &mat, 4, 2, 24, 1, -1, -1, 0, flags),
+        ] {
+            let result = result.unwrap();
+            assert_eq!(result.score, 10);
+            assert_eq!(result.cigar, [0x12, 0x80]);
+        }
+
+        let q = [0; 3];
+        let flags = KswFlags::EXTZ_ONLY;
+        for result in [
+            try_ksw_extz2(&q, &q, 5, &mat, 4, 2, -1, -1, 0, flags),
+            try_ksw_extd2(&q, &q, 5, &mat, 4, 2, 24, 1, -1, -1, 0, flags),
+            try_ksw_exts2_dispatch(&q, &q, 5, &mat, 4, 2, 24, 9, -1, -1, 0, 0, 0, None, flags),
+        ] {
+            let result = result.unwrap();
+            assert_eq!(
+                (result.max, result.max_t, result.max_q, result.score),
+                (6, 2, 2, 6)
+            );
+            assert!(!result.reach_end);
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let right = try_ksw_extz2_dispatch(
+                &[0, 2, 0, 0, 0, 0],
+                &[0, 2, 1, 0, 0],
+                5,
+                &mat,
+                4,
+                2,
+                31,
+                7,
+                -1,
+                KswFlags::RIGHT,
+            )
+            .unwrap();
+            assert_eq!(right.cigar, [0x50, 0x11]);
+            let approx = try_ksw_extd2_dispatch(
+                &[0, 0],
+                &[0],
+                5,
+                &mat,
+                4,
+                2,
+                24,
+                1,
+                7,
+                0,
+                0,
+                KswFlags::APPROX_MAX | KswFlags::APPROX_DROP,
+            )
+            .unwrap();
+            assert!(approx.zdropped);
+            assert_eq!((approx.max, approx.cigar.as_slice()), (2, &[0x10][..]));
+        }
+    }
+
+    #[test]
+    fn scalar_extension_scoring_and_drop_match_pinned_c() {
+        let mut mat = Vec::new();
+        crate::align::score::gen_simple_mat(5, &mut mat, 2, 4, 0);
+        let flags = KswFlags::empty();
+        let single = try_ksw_extz2(&[0], &[4], 5, &mat, 4, 2, 7, -1, 0, flags).unwrap();
+        let dual = try_ksw_extd2(&[0], &[4], 5, &mat, 4, 2, 24, 1, 7, -1, 0, flags).unwrap();
+        assert_eq!((single.score, dual.score), (-2, -1));
+
+        mat[1] = -3;
+        let flags = KswFlags::GENERIC_SC;
+        let single = try_ksw_extz2(&[1], &[0], 5, &mat, 4, 2, 7, -1, 0, flags).unwrap();
+        let dual = try_ksw_extd2(&[1], &[0], 5, &mat, 4, 2, 24, 1, 7, -1, 0, flags).unwrap();
+        assert_eq!((single.score, dual.score), (-3, -3));
+
+        let flags = KswFlags::APPROX_MAX | KswFlags::APPROX_DROP;
+        let single = try_ksw_extz2(&[0], &[1], 5, &mat, 4, 2, 7, 0, 0, flags).unwrap();
+        let dual = try_ksw_extd2(&[0], &[1], 5, &mat, 4, 2, 24, 1, 7, 0, 0, flags).unwrap();
+        assert_eq!((single.score, single.zdropped), (-3, false));
+        assert_eq!((dual.score, dual.zdropped), (KSW_NEG_INF, true));
+    }
+
+    #[test]
+    fn directionless_splice_alignment_omits_motif_penalties() {
+        let query = [0, 0];
+        let mut target = [1; 26];
+        target[0] = 0;
+        target[25] = 0;
+        let mat = make_mat();
+        let flags = KswFlags::SPLICE_CMPLX;
+        for result in [
+            try_ksw_exts2_rot(
+                &query, &target, 5, &mat, 4, 2, 24, 9, 7, -1, 0, 0, 0, None, flags,
+            ),
+            crate::align::ksw2_simd::try_ksw_exts2_dispatch(
+                &query, &target, 5, &mat, 4, 2, 24, 9, 7, -1, 0, 0, 0, None, flags,
+            ),
+        ] {
+            let result = result.unwrap();
+            assert_eq!(result.score, -20);
+            assert_eq!(result.cigar, [0x10, 0x183, 0x10]);
+        }
+    }
+
+    #[test]
     fn checked_kernels_share_input_errors() {
         use crate::align::ksw2_simd::*;
         let mat = make_mat();
@@ -2563,6 +2712,20 @@ mod tests {
             Err(KswError::Alphabet { .. })
         ));
         assert!(try_ksw_extz2_dispatch(seq, seq, 5, &mat, 4, 2, i32::MAX, 50, 0, f).is_ok());
+        let aligned = try_ksw_extz2_dispatch(
+            &[0],
+            &[0],
+            5,
+            &mat,
+            4,
+            2,
+            -1,
+            100,
+            i32::MAX,
+            KswFlags::EXTZ_ONLY,
+        )
+        .unwrap();
+        assert!(aligned.reach_end);
         for (q, e) in [(4, 0), (127, 1)] {
             let result =
                 try_ksw_exts2_dispatch(seq, seq, 5, &mat, q, e, 12, 9, -1, 50, 0, 0, 0, None, f);
@@ -2617,7 +2780,7 @@ mod tests {
         let target = [3u8, 0, 1, 2, 3, 0, 1, 4, 2, 3, 1, 2, 0, 3, 2, 1, 0];
         assert_eq!(
             ksw_ll_i16(&query, &target, 5, &mat, 4, 2),
-            ksw_ll_i16_scalar(&query, &target, 5, &mat, 4, 2)
+            ksw_ll_i16_scalar(&query, &target, 5, &mat, 4, 2).unwrap()
         );
     }
 
@@ -2628,8 +2791,23 @@ mod tests {
         let target = [3u8, 0, 1, 2, 3, 0, 1, 4, 2, 3, 1, 2, 0, 3, 2, 1, 0];
         assert_eq!(
             ksw_ll_i16(&query, &target, 5, &mat, 4, 2),
-            ksw_ll_i16_scalar(&query, &target, 5, &mat, 4, 2)
+            ksw_ll_i16_scalar(&query, &target, 5, &mat, 4, 2).unwrap()
         );
+    }
+
+    #[test]
+    fn test_ksw_ll_i16_stripe_ties_and_saturation() {
+        let mat = make_mat();
+        let tied = [1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1];
+        let long = [0; 320];
+        for (q, t, mat, m, expected) in [
+            (&[0][..], &[1][..], mat.as_slice(), 5, (0, 7, 0)),
+            (&tied[..], &[0][..], mat.as_slice(), 5, (2, 1, 0)),
+            (&long[..], &long[..], &[127][..], 1, (32767, 319, 319)),
+        ] {
+            assert_eq!(ksw_ll_i16_scalar(q, t, m, mat, 4, 2), Ok(expected));
+            assert_eq!(ksw_ll_i16(q, t, m, mat, 4, 2), expected);
+        }
     }
 
     #[test]

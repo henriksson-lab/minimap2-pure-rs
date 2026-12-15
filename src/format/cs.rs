@@ -9,9 +9,37 @@ fn diff_tag_capacity(cigar_len: usize, qlen: usize, rlen: usize, floor: usize) -
     floor.max(cigar_len.saturating_mul(4).saturating_add(qlen.min(rlen)))
 }
 
+fn fetch_tag_reference(mi: &MmIdx, r: &AlignReg, qstrand: bool) -> Option<Vec<u8>> {
+    let rid = u32::try_from(r.rid).ok()?;
+    let start = u32::try_from(r.rs).ok()?;
+    let end = u32::try_from(r.re).ok()?;
+    let len = end.checked_sub(start)?;
+    let reference = mi.seqs.get(rid as usize)?;
+    if end > reference.len {
+        return None;
+    }
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let rev = qstrand && r.rev;
+    let packed_end = if rev { reference.len - start } else { end };
+    let words = reference
+        .offset
+        .checked_add(u64::from(packed_end))?
+        .div_ceil(8);
+    if words > mi.packed_seq.len() as u64 {
+        return None;
+    }
+    let mut bases = Vec::new();
+    bases.try_reserve_exact(len as usize).ok()?;
+    bases.resize(len as usize, 0);
+    let fetched = mi.getseq2(rev, rid, start, end, &mut bases);
+    (u32::try_from(fetched).ok() == Some(len)).then_some(bases)
+}
+
 /// Generate the `cs` tag describing per-base differences along a CIGAR-aware alignment.
 ///
-/// Returns `None` if no CIGAR is attached to the region.
+/// Returns `None` if no CIGAR is attached or the reference interval cannot be read.
 ///
 /// # Parameters
 /// * `mi` - index used to fetch the reference subsequence covered by `[r.rs, r.re)`
@@ -42,15 +70,13 @@ fn gen_cs_impl(
     let mut q_off = 0usize;
     let mut t_off = r.rs as usize;
 
-    // Fetch reference region
-    let rlen = (r.re - r.rs) as usize;
-    let mut s = String::with_capacity(diff_tag_capacity(p.cigar.0.len(), qseq.len(), rlen, 256));
-    let mut tseq = vec![0u8; rlen];
-    if qstrand {
-        mi.getseq2(r.rev, r.rid as u32, r.rs as u32, r.re as u32, &mut tseq);
-    } else {
-        mi.getseq(r.rid as u32, r.rs as u32, r.re as u32, &mut tseq);
-    }
+    let tseq = fetch_tag_reference(mi, r, qstrand)?;
+    let mut s = String::with_capacity(diff_tag_capacity(
+        p.cigar.0.len(),
+        qseq.len(),
+        tseq.len(),
+        256,
+    ));
 
     for &c in &p.cigar.0 {
         let op = (c & 0xf) as usize;
@@ -184,7 +210,7 @@ fn write_indel_ds(s: &mut String, len: usize, seq: &[u8], ll: usize, lr: usize) 
 /// Generate the `ds` tag — a cs-like representation that annotates indels with
 /// flanking tandem-repeat context (brackets mark the ambiguous repeat extent).
 ///
-/// Returns `None` if no CIGAR is attached.
+/// Returns `None` if no CIGAR is attached or the reference interval cannot be read.
 ///
 /// # Parameters
 /// * `mi` - index used to fetch the reference subsequence covered by `[r.rs, r.re)`
@@ -210,14 +236,13 @@ fn gen_ds_impl(
     let mut q_off = 0usize;
     let mut t_off = 0usize;
 
-    let rlen = (r.re - r.rs) as usize;
-    let mut s = String::with_capacity(diff_tag_capacity(p.cigar.0.len(), qseq.len(), rlen, 256));
-    let mut tseq = vec![0u8; rlen];
-    if qstrand {
-        mi.getseq2(r.rev, r.rid as u32, r.rs as u32, r.re as u32, &mut tseq);
-    } else {
-        mi.getseq(r.rid as u32, r.rs as u32, r.re as u32, &mut tseq);
-    }
+    let tseq = fetch_tag_reference(mi, r, qstrand)?;
+    let mut s = String::with_capacity(diff_tag_capacity(
+        p.cigar.0.len(),
+        qseq.len(),
+        tseq.len(),
+        256,
+    ));
 
     for &c in &p.cigar.0 {
         let op = (c & 0xf) as usize;
@@ -333,7 +358,7 @@ fn gen_ds_impl(
 
 /// Generate the SAM `MD` tag describing the reference relative to the query.
 ///
-/// Returns `None` if no CIGAR is attached.
+/// Returns `None` if no CIGAR is attached or the reference interval cannot be read.
 ///
 /// # Parameters
 /// * `mi` - index used to fetch the reference subsequence covered by `[r.rs, r.re)`
@@ -353,14 +378,13 @@ fn gen_md_impl(mi: &MmIdx, r: &AlignReg, qseq: &[u8], qstrand: bool) -> Option<S
     let mut t_off = r.rs as usize;
     let mut n_match = 0u32;
 
-    let rlen = (r.re - r.rs) as usize;
-    let mut s = String::with_capacity(diff_tag_capacity(p.cigar.0.len(), qseq.len(), rlen, 128));
-    let mut tseq = vec![0u8; rlen];
-    if qstrand {
-        mi.getseq2(r.rev, r.rid as u32, r.rs as u32, r.re as u32, &mut tseq);
-    } else {
-        mi.getseq(r.rid as u32, r.rs as u32, r.re as u32, &mut tseq);
-    }
+    let tseq = fetch_tag_reference(mi, r, qstrand)?;
+    let mut s = String::with_capacity(diff_tag_capacity(
+        p.cigar.0.len(),
+        qseq.len(),
+        tseq.len(),
+        128,
+    ));
 
     for &c in &p.cigar.0 {
         let op = (c & 0xf) as usize;
@@ -464,6 +488,26 @@ mod tests {
         let (mi, r, qseq) = make_index_and_reg();
         let cs = gen_cs(&mi, &r, &qseq, true).unwrap();
         assert_eq!(cs, ":8"); // 8 matches in short form
+    }
+
+    #[test]
+    fn difference_tags_reject_unreadable_reference_spans() {
+        let (mut mi, mut r, qseq) = make_index_and_reg();
+        r.rev = true;
+        for (start, end) in [(2, 1), (-1, 7), (0, 13), (i32::MIN, i32::MAX)] {
+            r.rs = start;
+            r.re = end;
+            assert!(gen_cs(&mi, &r, &qseq, true).is_none());
+            assert!(gen_ds(&mi, &r, &qseq, true).is_none());
+            assert!(gen_md(&mi, &r, &qseq).is_none());
+        }
+
+        r.rs = 0;
+        r.re = 8;
+        mi.packed_seq.clear();
+        assert!(gen_cs_qstrand(&mi, &r, &qseq, true).is_none());
+        assert!(gen_ds_qstrand(&mi, &r, &qseq, true).is_none());
+        assert!(gen_md_qstrand(&mi, &r, &qseq).is_none());
     }
 
     #[test]

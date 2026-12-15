@@ -261,6 +261,8 @@ fn set_pe_thru(qlens: &[i32], n_regs: &[usize], regs: &mut [Vec<AlignReg>]) {
 ///
 /// Uses three different score ratios depending on whether the secondary is
 /// near the primary, on the opposite side of a segment boundary, or unpaired.
+/// A region count larger than the input or missing paired lengths leaves the
+/// regions unchanged.
 ///
 /// # Parameters
 /// * `pri_ratio` - default secondary/primary score ratio
@@ -285,36 +287,44 @@ pub fn select_sub_multi(
     n_regs: &mut usize,
     regs: &mut Vec<AlignReg>,
 ) {
-    if pri_ratio <= 0.0 || regs.is_empty() {
+    let n = *n_regs;
+    if pri_ratio <= 0.0 || regs.is_empty() || n > regs.len() {
         return;
     }
-    let n = *n_regs;
-    let max_dist = if n_segs == 2 {
-        qlens[0] + qlens[1] + max_gap_ref
-    } else {
-        0
+    let (boundary, max_dist) = match (n_segs, qlens) {
+        (2, [first, second, ..]) => (
+            *first,
+            i64::from(*first) + i64::from(*second) + i64::from(max_gap_ref),
+        ),
+        (2, _) => return,
+        _ => (0, 0),
     };
     let mut n_2nd = 0i32;
     let mut keep = vec![false; n];
 
-    for i in 0..n {
+    for (i, keep_hit) in keep.iter_mut().enumerate() {
         let mut to_keep = false;
         let parent_idx = regs[i].parent as usize;
         if regs[i].parent == i as i32 {
             to_keep = true; // primary
-        } else if parent_idx < n && regs[i].score + min_diff >= regs[parent_idx].score {
+        } else if parent_idx < n
+            && i64::from(regs[i].score) + i64::from(min_diff) >= i64::from(regs[parent_idx].score)
+        {
             to_keep = true;
         } else if parent_idx < n {
             let p = &regs[parent_idx];
             let q = &regs[i];
-            if p.rev == q.rev && p.rid == q.rid && q.re - p.rs < max_dist && p.re - q.rs < max_dist
+            if p.rev == q.rev
+                && p.rid == q.rid
+                && i64::from(q.re) - i64::from(p.rs) < max_dist
+                && i64::from(p.re) - i64::from(q.rs) < max_dist
             {
                 if q.score as f32 >= p.score as f32 * pri1 {
                     to_keep = true;
                 }
             } else {
-                let is_par_both = n_segs == 2 && p.qs < qlens[0] && p.qe > qlens[0];
-                let is_chi_both = n_segs == 2 && q.qs < qlens[0] && q.qe > qlens[0];
+                let is_par_both = n_segs == 2 && p.qs < boundary && p.qe > boundary;
+                let is_chi_both = n_segs == 2 && q.qs < boundary && q.qe > boundary;
                 if is_chi_both || is_chi_both == is_par_both {
                     if q.score as f32 >= p.score as f32 * pri_ratio {
                         to_keep = true;
@@ -331,12 +341,12 @@ pub fn select_sub_multi(
                 n_2nd += 1;
             }
         }
-        keep[i] = to_keep;
+        *keep_hit = to_keep;
     }
 
     let mut k = 0usize;
-    for i in 0..n {
-        if keep[i] {
+    for (i, keep_hit) in keep.into_iter().enumerate() {
+        if keep_hit {
             if k != i {
                 regs[k] = regs[i].clone();
             }
@@ -375,6 +385,25 @@ mod tests {
         let mut n_regs = [0usize, 0usize];
         let mut regs: Vec<Vec<AlignReg>> = vec![Vec::new(), Vec::new()];
         pair(800, 33, 0, 2, &[150, 150], &mut n_regs, &mut regs);
+    }
+
+    #[test]
+    fn large_gap_cutoff_keeps_close_secondary() {
+        let mut regs = vec![test_reg(0, 0, 100), test_reg(1, 0, 30)];
+        let mut n_regs = regs.len();
+        select_sub_multi(
+            0.8,
+            0.2,
+            0.7,
+            i32::MAX,
+            10,
+            5,
+            2,
+            &[150, 150],
+            &mut n_regs,
+            &mut regs,
+        );
+        assert_eq!(n_regs, 2);
     }
 
     #[test]

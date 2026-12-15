@@ -1415,16 +1415,17 @@ fn align1_impl(
     let (rs0, qs0, re0, qe0) = if is_sr && !is_hpc {
         let qs0 = 0;
         let qe0 = qlen;
-        let mut l = qs;
-        if l * opt.a + opt.end_bonus > opt.q {
-            l += (l * opt.a + opt.end_bonus - opt.q) / opt.e;
-        }
-        let rs0 = (rs - l).max(0);
-        let mut l = qlen - qe;
-        if l * opt.a + opt.end_bonus > opt.q {
-            l += (l * opt.a + opt.end_bonus - opt.q) / opt.e;
-        }
-        let re0 = (re + l).min(ref_len);
+        let extension = |clip: i32| {
+            let clip = i64::from(clip);
+            let score = clip * i64::from(opt.a) + i64::from(opt.end_bonus) - i64::from(opt.q);
+            if score > 0 {
+                clip + score / i64::from(opt.e)
+            } else {
+                clip
+            }
+        };
+        let rs0 = (i64::from(rs) - extension(qs)).max(0) as i32;
+        let re0 = (i64::from(re) + extension(qlen - qe)).min(i64::from(ref_len)) as i32;
         (rs0, qs0, re0, qe0)
     } else {
         let first_raw = &a[raw_as];
@@ -2325,18 +2326,36 @@ pub fn align1_inv(
         return None;
     }
 
-    let ql = if r1.rev { r1.qs - r2.qe } else { r2.qs - r1.qe };
-    let tl = r2.rs - r1.re;
-    if ql < opt.min_chain_score || ql > opt.max_gap {
+    let ref_len = mi.seqs.get(usize::try_from(r1.rid).ok()?)?.len;
+    let query_len = usize::try_from(qlen).ok()?;
+    if qseq_fwd.len() != query_len
+        || qseq_rev.len() != query_len
+        || [r1, r2].iter().any(|r| {
+            r.qs < 0
+                || r.qs > r.qe
+                || r.qe > qlen
+                || r.rs < 0
+                || r.rs > r.re
+                || r.re as u32 > ref_len
+        })
+    {
         return None;
     }
-    if tl < opt.min_chain_score || tl > opt.max_gap {
+
+    let ql = if r1.rev { r1.qs - r2.qe } else { r2.qs - r1.qe };
+    let tl = r2.rs - r1.re;
+    if ql <= 0 || ql < opt.min_chain_score || ql > opt.max_gap {
+        return None;
+    }
+    if tl <= 0 || tl < opt.min_chain_score || tl > opt.max_gap {
         return None;
     }
 
     // Get reference and query subsequences
     let mut tseq = vec![0u8; tl as usize];
-    mi.getseq(r1.rid as u32, r1.re as u32, r2.rs as u32, &mut tseq);
+    if mi.getseq(r1.rid as u32, r1.re as u32, r2.rs as u32, &mut tseq) != tl {
+        return None;
+    }
 
     // Get reverse-complement query for the inversion gap
     let qseq_src = if r1.rev { qseq_fwd } else { qseq_rev };
@@ -2345,10 +2364,8 @@ pub fn align1_inv(
     } else {
         (qlen - r2.qs) as usize
     };
-    if q_start + ql as usize > qseq_src.len() {
-        return None;
-    }
-    let qsub = &qseq_src[q_start..q_start + ql as usize];
+    let q_end = q_start.checked_add(ql as usize)?;
+    let qsub = qseq_src.get(q_start..q_end)?;
 
     // Reverse both for LL alignment
     let qsub_rev: Vec<u8> = qsub.iter().rev().copied().collect();
@@ -2356,7 +2373,7 @@ pub fn align1_inv(
 
     // Quick score check with ksw_ll_i16
     let (score, q_off_rev, t_off_rev) =
-        ksw2::ksw_ll_i16(&qsub_rev, &tseq_rev, 5, mat, opt.q, opt.e);
+        ksw2::try_ksw_ll_i16(&qsub_rev, &tseq_rev, 5, mat, opt.q, opt.e).ok()?;
     if score < opt.min_dp_max {
         return None;
     }
@@ -2692,14 +2709,17 @@ pub fn try_align_skeleton(
     qstr: &[u8],
     regs: &mut Vec<AlignReg>,
     a: &mut [Mm128],
-) -> Result<(), String> {
+) -> Result<(), crate::map::MapError> {
     use crate::flags::{IdxFlags, MapFlags};
+    use crate::map::MapError;
 
     if usize::try_from(qlen).ok() != Some(qstr.len()) {
-        return Err("query length does not match query slice".into());
+        return Err(MapError::Query("query length does not match query slice"));
     }
     if mi.flag.contains(IdxFlags::NO_SEQ) {
-        return Err("skeleton alignment requires packed reference bases".into());
+        return Err(MapError::Index(
+            "skeleton alignment requires packed reference bases",
+        ));
     }
     crate::map::CheckedMapper::new(mi, opt)?.check_lengths(&[qstr])?;
 
@@ -2710,16 +2730,24 @@ pub fn try_align_skeleton(
     let mut end = 0;
     for r in ordered {
         if r.as_ < end || r.cnt <= 0 {
-            return Err("invalid or overlapping anchor spans".into());
+            return Err(MapError::Chain("invalid or overlapping anchor spans"));
         }
         if r.extra.is_some() || r.score < 0 || r.mlen < 0 || r.blen < 0 {
-            return Err("expected unaligned chains with nonnegative lengths and scores".into());
+            return Err(MapError::Chain(
+                "expected unaligned chains with nonnegative lengths and scores",
+            ));
         }
-        end = r.as_.checked_add(r.cnt).ok_or("anchor range overflow")?;
+        end = r
+            .as_
+            .checked_add(r.cnt)
+            .ok_or(MapError::Chain("anchor range overflow"))?;
         let anchors = a
             .get(r.as_ as usize..end as usize)
-            .ok_or("missing anchors")?;
-        let seq = mi.seqs.get(r.rid as usize).ok_or("invalid reference ID")?;
+            .ok_or(MapError::Chain("missing anchors"))?;
+        let seq = mi
+            .seqs
+            .get(r.rid as usize)
+            .ok_or(MapError::Chain("invalid reference ID"))?;
         if r.rs < 0
             || r.rs >= r.re
             || r.re > seq.len as i32
@@ -2727,7 +2755,7 @@ pub fn try_align_skeleton(
             || r.qs >= r.qe
             || r.qe > qlen
         {
-            return Err("region outside reference or query".into());
+            return Err(MapError::Chain("region outside reference or query"));
         }
         let (qs, qe) = if r.rev && !opt.flag.contains(MapFlags::QSTRAND) {
             (qlen - r.qe, qlen - r.qs)
@@ -2749,7 +2777,7 @@ pub fn try_align_skeleton(
                 || span > y + 1
                 || (!mi.flag.contains(IdxFlags::HPC) && span > x + 1)
             {
-                return Err("inconsistent anchor coordinates or span".into());
+                return Err(MapError::Chain("inconsistent anchor coordinates or span"));
             }
             prev = (x, y);
         }
@@ -2760,7 +2788,9 @@ pub fn try_align_skeleton(
             || anchors[0].y as i32 + 1 - span != qs
             || prev != (r.re - 1, qe - 1)
         {
-            return Err("chain endpoints do not match the supplied region".into());
+            return Err(MapError::Chain(
+                "chain endpoints do not match the supplied region",
+            ));
         }
     }
     align_skeleton(opt, mi, qlen, qstr, regs, a);

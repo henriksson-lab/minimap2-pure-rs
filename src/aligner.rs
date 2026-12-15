@@ -47,14 +47,19 @@ impl Aligner {
     }
 
     /// Validate the index and options before mapping. For repeated queries,
-    /// reuse [`map::CheckedMapper`] to scan the index only once.
-    pub fn try_map(&self, seq: &[u8]) -> Result<Vec<AlignReg>, String> {
+    /// reuse [`Self::checked_mapper`] to scan the index only once.
+    pub fn try_map(&self, seq: &[u8]) -> Result<Vec<AlignReg>, map::MapError> {
         Ok(self.try_map_named("", seq)?.regs)
     }
 
     /// Checked counterpart to [`Self::map_named`]. Scans the index on each call.
-    pub fn try_map_named(&self, name: &str, seq: &[u8]) -> Result<map::MapResult, String> {
-        map::try_map_query(&self.idx, &self.map_opt, name, seq)
+    pub fn try_map_named(&self, name: &str, seq: &[u8]) -> Result<map::MapResult, map::MapError> {
+        self.checked_mapper()?.try_map_named(name, seq)
+    }
+
+    /// Validate the index and options once for a batch of mapping calls.
+    pub fn checked_mapper(&self) -> Result<map::CheckedMapper<'_>, map::MapError> {
+        map::CheckedMapper::new(&self.idx, &self.map_opt)
     }
 
     /// Map a single anonymous query sequence and return its alignment regions.
@@ -96,6 +101,7 @@ impl Aligner {
         seq: &[u8],
         result: &map::MapResult,
     ) -> Result<Vec<String>, crate::format::FormatError> {
+        crate::format::validate_record_text(name, None, self.map_opt.flag)?;
         let qlen = crate::format::query_length(seq)?;
         for r in &result.regs {
             crate::format::validate_record(&self.idx, r, qlen, self.map_opt.flag)?;
@@ -153,6 +159,13 @@ impl AlignerBuilder {
         self
     }
 
+    /// Apply a minimap2 preset and report an unrecognized name.
+    pub fn try_preset(mut self, name: &str) -> Result<Self, map::MapError> {
+        options::set_opt(Some(name), &mut self.idx_opt, &mut self.map_opt)
+            .map_err(map::MapError::Options)?;
+        Ok(self)
+    }
+
     /// Set the path used at `build()` time. May be a FASTA/FASTQ reference or a prebuilt `.mmi` index.
     ///
     /// # Parameters
@@ -195,8 +208,8 @@ impl AlignerBuilder {
         self
     }
 
-    /// Finalize the builder. Loads the prebuilt index or builds one from the FASTA path,
-    /// then calls `mapopt_update` so options like `mid_occ` are derived from the index.
+    /// Finalize the builder with a single-part index or build one from a reference file.
+    /// Calls `mapopt_update` so options like `mid_occ` are derived from the index.
     pub fn build(mut self) -> Result<Aligner, String> {
         let path = self
             .index_path
@@ -210,25 +223,27 @@ impl AlignerBuilder {
         let is_idx = crate::index::io::is_idx_file(path)
             .map_err(|e| format!("Failed to check index: {}", e))?;
 
-        let idx = if is_idx {
-            let mut f =
-                std::fs::File::open(path).map_err(|e| format!("Failed to open index: {}", e))?;
-            crate::index::io::idx_load(&mut f)
-                .map_err(|e| format!("Failed to load index: {}", e))?
-                .ok_or_else(|| "Empty index file".to_string())?
-        } else {
-            MmIdx::build_from_file(
-                path,
-                self.idx_opt.w as i32,
-                self.idx_opt.k as i32,
-                self.idx_opt.bucket_bits,
-                self.idx_opt.flag,
-                self.idx_opt.mini_batch_size,
-                self.idx_opt.batch_size,
-            )
-            .map_err(|e| format!("Failed to build index: {}", e))?
-            .ok_or_else(|| "Empty reference".to_string())?
-        };
+        let mut reader = crate::index::reader::IdxReader::open(
+            path,
+            is_idx,
+            self.idx_opt.w.into(),
+            self.idx_opt.k.into(),
+            self.idx_opt.bucket_bits,
+            self.idx_opt.flag,
+            self.idx_opt.mini_batch_size,
+            u64::MAX,
+        )
+        .map_err(|e| format!("Failed to open index input: {e}"))?;
+        let idx = reader
+            .read_next()
+            .map_err(|e| format!("Failed to read index: {e}"))?
+            .ok_or_else(|| "Empty index or reference".to_string())?;
+        if !reader
+            .is_eof()
+            .map_err(|e| format!("Failed to check for additional index parts: {e}"))?
+        {
+            return Err("Aligner requires a single-part index".into());
+        }
 
         if self.cigar && idx.flag.contains(crate::flags::IdxFlags::NO_SEQ) {
             return Err("CIGAR output requires target sequences in the index".into());

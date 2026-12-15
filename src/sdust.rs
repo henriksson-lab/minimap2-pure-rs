@@ -7,34 +7,36 @@ const SD_WMSK: u32 = (SD_WTOT as u32) - 1;
 
 #[derive(Clone)]
 struct PerfIntv {
-    start: i32,
-    finish: i32,
-    r: i32,
+    start: i64,
+    finish: i64,
+    r: i64,
     l: i32,
 }
 
 /// SDUST low-complexity masking.
 ///
 /// Returns a list of masked intervals as `(start, end)` pairs (0-based, end exclusive).
+/// Returns an empty list if the sequence length exceeds the u32 coordinate range.
 ///
 /// # Parameters
 /// * `seq` - input sequence (ASCII); non-ACGT flushes pending intervals and resets the current word
 /// * `threshold` - score threshold (default 20 in minimap2)
-/// * `window` - window size in bases (default 64 in minimap2)
+/// * `window` - window size in bases (default 64 in minimap2). Windows
+///   shorter than three bases cannot contain a scored 3-mer.
 pub fn sdust(seq: &[u8], threshold: i32, window: i32) -> Vec<(u32, u32)> {
+    if window < SD_WLEN as i32 || u32::try_from(seq.len()).is_err() {
+        return Vec::new();
+    }
     let mut buf = SdustBuf::new();
     sdust_core(seq, threshold, window, &mut buf);
     buf.res
-        .iter()
-        .map(|&v| ((v >> 32) as u32, v as u32))
-        .collect()
 }
 
 /// Reusable buffer for repeated SDUST calls.
 struct SdustBuf {
     w: VecDeque<i32>,
     p: Vec<PerfIntv>,
-    res: Vec<u64>,
+    res: Vec<(u32, u32)>,
 }
 
 impl SdustBuf {
@@ -60,33 +62,33 @@ fn shift_window(
     threshold: i32,
     window: i32,
     big_l: &mut i32,
-    rw: &mut i32,
-    rv: &mut i32,
+    rw: &mut i64,
+    rv: &mut i64,
     cw: &mut [i32; SD_WTOT],
     cv: &mut [i32; SD_WTOT],
 ) {
     if w.len() as i32 > window - SD_WLEN as i32 {
         let s = w.pop_front().unwrap();
         cw[s as usize] -= 1;
-        *rw -= cw[s as usize];
+        *rw -= i64::from(cw[s as usize]);
         if *big_l > w.len() as i32 {
             *big_l -= 1;
             cv[s as usize] -= 1;
-            *rv -= cv[s as usize];
+            *rv -= i64::from(cv[s as usize]);
         }
     }
     w.push_back(t);
     *big_l += 1;
-    *rw += cw[t as usize];
+    *rw += i64::from(cw[t as usize]);
     cw[t as usize] += 1;
-    *rv += cv[t as usize];
+    *rv += i64::from(cv[t as usize]);
     cv[t as usize] += 1;
-    if cv[t as usize] * 10 > threshold << 1 {
+    if i64::from(cv[t as usize]) * 10 > i64::from(threshold) * 2 {
         loop {
             let idx = w.len() as i32 - *big_l;
             let s = w[idx as usize];
             cv[s as usize] -= 1;
-            *rv -= cv[s as usize];
+            *rv -= i64::from(cv[s as usize]);
             *big_l -= 1;
             if s == t {
                 break;
@@ -95,24 +97,18 @@ fn shift_window(
     }
 }
 
-fn save_masked_regions(res: &mut Vec<u64>, p: &mut Vec<PerfIntv>, start: i32) {
-    if p.is_empty() || p.last().unwrap().start >= start {
+fn save_masked_regions(res: &mut Vec<(u32, u32)>, p: &mut Vec<PerfIntv>, start: i64) {
+    let Some(last) = p.last().filter(|last| last.start < start) else {
         return;
-    }
-    let last_p = p.last().unwrap();
-    let mut saved = false;
-    if let Some(last_res) = res.last_mut() {
-        let s = (*last_res >> 32) as i32;
-        let f = *last_res as u32 as i32;
-        if last_p.start <= f {
-            saved = true;
-            let new_f = if f > last_p.finish { f } else { last_p.finish };
-            *last_res = (s as u64) << 32 | new_f as u64;
-        }
-    }
-    if !saved {
-        let last_p = p.last().unwrap();
-        res.push((last_p.start as u64) << 32 | last_p.finish as u64);
+    };
+    let finish = last.finish.min(i64::from(u32::MAX)) as u32;
+    if let Some(previous) = res
+        .last_mut()
+        .filter(|previous| last.start <= i64::from(previous.1))
+    {
+        previous.1 = previous.1.max(finish);
+    } else {
+        res.push((last.start.min(i64::from(u32::MAX)) as u32, finish));
     }
     // remove perfect intervals that have fallen out of the window
     let mut i = p.len() as i32 - 1;
@@ -126,40 +122,45 @@ fn find_perfect(
     p: &mut Vec<PerfIntv>,
     w: &VecDeque<i32>,
     threshold: i32,
-    start: i32,
+    start: i64,
     big_l: i32,
-    rv: i32,
+    rv: i64,
     cv: &[i32; SD_WTOT],
 ) {
     let mut c = *cv;
     let mut r = rv;
-    let mut max_r: i32 = 0;
+    let mut max_r: i64 = 0;
     let mut max_l: i32 = 0;
     let wlen = w.len() as i32;
 
     let mut i = wlen - big_l - 1;
     while i >= 0 {
         let t = w[i as usize];
-        r += c[t as usize];
+        r += i64::from(c[t as usize]);
         c[t as usize] += 1;
         let new_r = r;
         let new_l = wlen - i - 1;
-        if new_r * 10 > threshold * new_l {
+        if i128::from(new_r) * 10 > i128::from(threshold) * i128::from(new_l) {
             let mut j = 0i32;
-            while j < p.len() as i32 && p[j as usize].start >= i + start {
+            let interval_start = i64::from(i) + start;
+            while j < p.len() as i32 && p[j as usize].start >= interval_start {
                 let pp = &p[j as usize];
-                if max_r == 0 || pp.r * max_l > max_r * pp.l {
+                if max_r == 0
+                    || i128::from(pp.r) * i128::from(max_l) > i128::from(max_r) * i128::from(pp.l)
+                {
                     max_r = pp.r;
                     max_l = pp.l;
                 }
                 j += 1;
             }
-            if max_r == 0 || new_r * max_l >= max_r * new_l {
+            if max_r == 0
+                || i128::from(new_r) * i128::from(max_l) >= i128::from(max_r) * i128::from(new_l)
+            {
                 max_r = new_r;
                 max_l = new_l;
                 let intv = PerfIntv {
-                    start: i + start,
-                    finish: wlen + (SD_WLEN as i32 - 1) + start,
+                    start: interval_start,
+                    finish: i64::from(wlen) + SD_WLEN as i64 - 1 + start,
                     r: new_r,
                     l: new_l,
                 };
@@ -172,14 +173,15 @@ fn find_perfect(
 
 fn sdust_core(seq: &[u8], threshold: i32, window: i32, buf: &mut SdustBuf) {
     buf.reset();
-    let mut rv: i32 = 0;
-    let mut rw: i32 = 0;
+    let mut rv: i64 = 0;
+    let mut rw: i64 = 0;
     let mut big_l: i32 = 0;
     let mut cv = [0i32; SD_WTOT];
     let mut cw = [0i32; SD_WTOT];
-    let mut l: i32 = 0;
+    let mut l: i64 = 0;
     let mut t: u32 = 0;
-    let l_seq = seq.len() as i32;
+    let l_seq = seq.len() as i64;
+    let window_length = i64::from(window);
 
     for i in 0..=l_seq {
         let b = if i < l_seq {
@@ -190,23 +192,19 @@ fn sdust_core(seq: &[u8], threshold: i32, window: i32, buf: &mut SdustBuf) {
         if b < 4 {
             l += 1;
             t = (t << 2 | b as u32) & SD_WMSK;
-            if l >= SD_WLEN as i32 {
-                let start = if l - window > 0 { l - window } else { 0 } + (i + 1 - l);
+            if l >= SD_WLEN as i64 {
+                let start = (l - window_length).max(0) + (i + 1 - l);
                 save_masked_regions(&mut buf.res, &mut buf.p, start);
                 shift_window(
                     t as i32, &mut buf.w, threshold, window, &mut big_l, &mut rw, &mut rv, &mut cw,
                     &mut cv,
                 );
-                if rw * 10 > big_l * threshold {
+                if i128::from(rw) * 10 > i128::from(big_l) * i128::from(threshold) {
                     find_perfect(&mut buf.p, &buf.w, threshold, start, big_l, rv, &cv);
                 }
             }
         } else {
-            let start = if l - window + 1 > 0 {
-                l - window + 1
-            } else {
-                0
-            } + (i + 1 - l);
+            let start = (l - window_length + 1).max(0) + (i + 1 - l);
             let mut s = start;
             while !buf.p.is_empty() {
                 save_masked_regions(&mut buf.res, &mut buf.p, s);
@@ -261,6 +259,14 @@ mod tests {
         let seq = b"ACGT";
         let result = sdust(seq, 20, 64);
         assert!(result.is_empty()); // too short to mask
+    }
+
+    #[test]
+    fn extreme_threshold_and_short_window() {
+        let seq = b"ACGT".repeat(40);
+        assert!(sdust(&seq, i32::MAX, 64).is_empty());
+        assert!(sdust(&seq, 20, 2).is_empty());
+        assert!(sdust(&vec![b'A'; 70_000], i32::MAX, 70_000).is_empty());
     }
 
     #[test]

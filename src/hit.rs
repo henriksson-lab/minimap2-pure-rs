@@ -351,7 +351,7 @@ pub fn set_parent(
                         if *dp_max2 < sci2 {
                             *dp_max2 = sci2;
                         }
-                        if j_dp_max - i_dp_max <= sub_diff {
+                        if i64::from(j_dp_max) - i64::from(i_dp_max) <= i64::from(sub_diff) {
                             cnt_sub = true;
                         }
                     }
@@ -536,21 +536,21 @@ fn update_dp_max_inner(qlen: i32, regs: &mut [AlignReg], frac: f32, a: i32, b: i
         return;
     }
 
-    let (mut best_gap_len, mut best_gap_open) = (0i32, 0i32);
+    let (mut best_gap_len, mut best_gap_open) = (0i64, 0i64);
     if let Some(ref p) = regs[mi].extra {
         for &c in &p.cigar.0 {
             let op = c & 0xf;
             if op == 1 || op == 2 {
                 best_gap_open += 1;
-                best_gap_len += (c >> 4) as i32;
+                best_gap_len += i64::from(c >> 4);
             }
         }
     }
-    let identity_den = regs[mi].blen
+    let identity_den = i64::from(regs[mi].blen)
         + regs[mi]
             .extra
             .as_ref()
-            .map(|p| p.n_ambi as i32)
+            .map(|p| i64::from(p.n_ambi))
             .unwrap_or(0)
         - best_gap_len
         + best_gap_open;
@@ -570,17 +570,17 @@ fn update_dp_max_inner(qlen: i32, regs: &mut [AlignReg], frac: f32, a: i32, b: i
 
     for r in regs.iter_mut() {
         if let Some(ref mut p) = r.extra {
-            let mut n_gap = 0i32;
+            let mut n_gap = 0i64;
             let mut gap_cost = 0.0f64;
             for &c in &p.cigar.0 {
                 let op = c & 0xf;
                 let len = (c >> 4) as i32;
                 if op == 1 || op == 2 {
                     gap_cost += b2 + crate::chain::mg_log2(1.0 + len as f32) as f64;
-                    n_gap += len;
+                    n_gap += i64::from(len);
                 }
             }
-            let n_mis = r.blen + p.n_ambi as i32 - r.mlen - n_gap;
+            let n_mis = i64::from(r.blen) + i64::from(p.n_ambi) - i64::from(r.mlen) - n_gap;
             let new_max =
                 (a as f64 * (r.mlen as f64 - b2 * n_mis as f64 - gap_cost) + 0.499) as i32;
             p.dp_max = new_max.max(0);

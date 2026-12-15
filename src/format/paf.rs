@@ -115,6 +115,7 @@ pub fn try_write_paf(
     seg_idx: i32,
     comment: Option<&str>,
 ) -> Result<String, FormatError> {
+    super::validate_record_text(qname, comment, flag)?;
     validate_paf(mi, qlen, r, flag, n_seg, seg_idx)?;
     Ok(write_paf(
         mi, qname, qlen, r, flag, rep_len, n_seg, seg_idx, comment,

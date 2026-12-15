@@ -4,6 +4,20 @@ use crate::index::MmIdx;
 use crate::options::{check_opt, IdxOpt, MapOpt};
 use crate::types::MM_MAX_SEG;
 
+/// Input that cannot be used for checked mapping or skeleton alignment.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum MapError {
+    #[error("invalid index: {0}")]
+    Index(&'static str),
+    #[error("invalid mapping options: {0}")]
+    Options(String),
+    #[error("invalid query: {0}")]
+    Query(&'static str),
+    #[error("invalid alignment chain: {0}")]
+    Chain(&'static str),
+}
+
 /// A checked, immutable view of the public index and options. Construction
 /// scans the reference storage and all buckets once. Reuse the view for a
 /// batch of queries so only the length checks run per query.
@@ -16,12 +30,14 @@ pub struct CheckedMapper<'a> {
 impl<'a> CheckedMapper<'a> {
     /// Check dimensions, stored positions, reference ranges and scoring
     /// parameters. Does not verify that the index hashes match its sequences.
-    pub fn new(mi: &'a MmIdx, opt: &'a MapOpt) -> Result<Self, String> {
+    pub fn new(mi: &'a MmIdx, opt: &'a MapOpt) -> Result<Self, MapError> {
         if !crate::sketch::valid_sketch_parameters(mi.w, mi.k)
             || !(0..=2 * mi.k).contains(&mi.bucket_bits)
             || 1usize.checked_shl(mi.bucket_bits as u32) != Some(mi.buckets.len())
         {
-            return Err("invalid sketch parameters or bucket table size".into());
+            return Err(MapError::Index(
+                "invalid sketch parameters or bucket table size",
+            ));
         }
         check_options(mi, opt)?;
         let longest = check_references(mi)?;
@@ -30,7 +46,7 @@ impl<'a> CheckedMapper<'a> {
     }
 
     /// Map one named query. The empty name denotes an anonymous query.
-    pub fn try_map_named(&self, name: &str, seq: &[u8]) -> Result<MapResult, String> {
+    pub fn try_map_named(&self, name: &str, seq: &[u8]) -> Result<MapResult, MapError> {
         self.check_lengths(&[seq])?;
         Ok(map_query(self.mi, self.opt, name, seq))
     }
@@ -40,19 +56,24 @@ impl<'a> CheckedMapper<'a> {
         &self,
         name: &str,
         seqs: &[&[u8]],
-    ) -> Result<Vec<MapResult>, String> {
+    ) -> Result<Vec<MapResult>, MapError> {
         self.check_lengths(seqs)?;
+        if seqs.len() > 1 && self.opt.flag.contains(MapFlags::QSTRAND) {
+            return Err(MapError::Query("QSTRAND requires a single query segment"));
+        }
         Ok(map_frag_queries(self.mi, self.opt, name, seqs))
     }
 
-    pub(crate) fn check_lengths(&self, seqs: &[&[u8]]) -> Result<(), String> {
+    pub(crate) fn check_lengths(&self, seqs: &[&[u8]]) -> Result<(), MapError> {
         if seqs.len() > MM_MAX_SEG {
-            return Err("too many query segments".into());
+            return Err(MapError::Query("too many query segments"));
         }
         let len = seqs
             .iter()
             .try_fold(0i32, |n, s| n.checked_add(i32::try_from(s.len()).ok()?))
-            .ok_or("query length exceeds signed coordinate range")?;
+            .ok_or(MapError::Query(
+                "query length exceeds signed coordinate range",
+            ))?;
 
         // Extension, paired-end distance and score calculations use i32.
         // Check the largest possible coordinates before entering those paths.
@@ -65,7 +86,9 @@ impl<'a> CheckedMapper<'a> {
             || len.checked_mul(opt.b.max(opt.transition.abs())).is_none()
             || drop > i64::from(i32::MAX)
         {
-            return Err("query and scoring parameters exceed signed coordinate range".into());
+            return Err(MapError::Query(
+                "query and scoring parameters exceed signed coordinate range",
+            ));
         }
         Ok(())
     }
@@ -77,7 +100,7 @@ pub fn try_map_query(
     opt: &MapOpt,
     name: &str,
     seq: &[u8],
-) -> Result<MapResult, String> {
+) -> Result<MapResult, MapError> {
     CheckedMapper::new(mi, opt)?.try_map_named(name, seq)
 }
 
@@ -87,46 +110,32 @@ pub fn try_map_frag_queries(
     opt: &MapOpt,
     name: &str,
     seqs: &[&[u8]],
-) -> Result<Vec<MapResult>, String> {
+) -> Result<Vec<MapResult>, MapError> {
     CheckedMapper::new(mi, opt)?.try_map_frag_queries(name, seqs)
 }
 
-fn check_options(mi: &MmIdx, opt: &MapOpt) -> Result<(), String> {
+fn check_options(mi: &MmIdx, opt: &MapOpt) -> Result<(), MapError> {
     let io = IdxOpt {
         k: mi.k as i16,
         w: mi.w as i16,
         flag: mi.flag,
         ..IdxOpt::default()
     };
-    check_opt(&io, opt)?;
-    // check_opt checks the gap sums. Also check each conversion to i8 and
-    // the multiplications done before alignment. Splice presets allow e2=0.
-    if opt.a <= 0
-        || opt.e2 < 0
-        || opt.q2 <= 0
-        || (opt.flag.contains(MapFlags::SPLICE) && opt.q2 <= opt.q + opt.e)
-        || [
-            opt.a,
-            opt.b,
-            opt.transition,
-            opt.noncan,
-            opt.junc_bonus,
-            opt.junc_pen,
-        ]
-        .iter()
-        .any(|&x| !(-127..=127).contains(&x))
-        || opt.min_chain_score < 0
+    check_opt(&io, opt).map_err(MapError::Options)?;
+    // Check multiplications and bounds used before alignment.
+    if opt.min_chain_score < 0
         || opt.min_chain_score.checked_mul(opt.a.max(2)).is_none()
         || opt.zdrop_inv < 0
         || opt.pe_bonus < 0
         || opt.end_bonus < -1
     {
-        return Err("invalid mapping scores or gap penalties".into());
+        return Err(MapError::Options(
+            "invalid mapping scores or gap penalties".into(),
+        ));
     }
     if opt.bw < 0
         || opt.bw_long > i32::MAX / 2
         || opt.max_gap < 0
-        || opt.sdust_thres > i32::MAX / 64
         || opt.max_chain_iter < 0
         || opt.anchor_ext_len < 0
         || [
@@ -145,24 +154,26 @@ fn check_options(mi: &MmIdx, opt: &MapOpt) -> Result<(), String> {
         || opt.chain_skip_scale < 0.0
         || opt.chain_gap_scale < 0.0
     {
-        return Err("invalid mapping distances or chain parameters".into());
+        return Err(MapError::Options(
+            "invalid mapping distances or chain parameters".into(),
+        ));
     }
     Ok(())
 }
 
-fn check_references(mi: &MmIdx) -> Result<i32, String> {
+fn check_references(mi: &MmIdx) -> Result<i32, MapError> {
     let mut end = 0usize;
     let mut longest = 0;
     if mi.seqs.len() > i32::MAX as usize {
-        return Err("too many references".into());
+        return Err(MapError::Index("too many references"));
     }
     for (rid, s) in mi.seqs.iter().enumerate() {
         if s.offset != end as u64 || s.len > i32::MAX as u32 {
-            return Err("invalid reference offset or length".into());
+            return Err(MapError::Index("invalid reference offset or length"));
         }
         end = end
             .checked_add(s.len as usize)
-            .ok_or("reference length overflow")?;
+            .ok_or(MapError::Index("reference length overflow"))?;
         longest = longest.max(s.len as i32);
         let range = 0..=s.len as i32;
         if let Some(juncs) = mi.junc_db.as_ref().and_then(|db| db.juncs.get(rid)) {
@@ -170,7 +181,7 @@ fn check_references(mi: &MmIdx) -> Result<i32, String> {
                 .iter()
                 .any(|j| j.st < 0 || j.st >= j.en || !range.contains(&j.en))
             {
-                return Err("invalid junction interval".into());
+                return Err(MapError::Index("invalid junction interval"));
             }
         }
         if let Some(jumps) = mi.jump_db.as_ref().and_then(|db| db.jumps.get(rid)) {
@@ -178,22 +189,22 @@ fn check_references(mi: &MmIdx) -> Result<i32, String> {
                 .iter()
                 .any(|j| !range.contains(&j.off) || !range.contains(&j.off2))
             {
-                return Err("invalid jump coordinates".into());
+                return Err(MapError::Index("invalid jump coordinates"));
             }
         }
     }
     if !mi.flag.contains(IdxFlags::NO_SEQ) {
         if mi.packed_seq.len() < end.div_ceil(8) {
-            return Err("missing packed reference bases".into());
+            return Err(MapError::Index("missing packed reference bases"));
         }
-        if (0..end).any(|i| crate::seq::packed::seq4_get(&mi.packed_seq, i) > 4) {
-            return Err("invalid packed reference symbol".into());
+        if !crate::seq::packed::valid_nt4(&mi.packed_seq, end) {
+            return Err(MapError::Index("invalid packed reference symbol"));
         }
     }
     Ok(longest)
 }
 
-fn check_buckets(mi: &MmIdx) -> Result<(), String> {
+fn check_buckets(mi: &MmIdx) -> Result<(), MapError> {
     let check_position = |val: u64| {
         let pos = (val as u32) >> 1;
         mi.seqs
@@ -202,13 +213,13 @@ fn check_buckets(mi: &MmIdx) -> Result<(), String> {
     };
     for bucket in &mi.buckets {
         if !bucket.p.iter().copied().all(check_position) {
-            return Err("bucket position outside reference".into());
+            return Err(MapError::Index("bucket position outside reference"));
         }
         let Some(h) = &bucket.h else { continue };
         for (&key, &val) in h {
             if key & 1 != 0 {
                 if !check_position(val) {
-                    return Err("singleton position outside reference".into());
+                    return Err(MapError::Index("singleton position outside reference"));
                 }
             } else {
                 let offset = (val >> 32) as usize;
@@ -219,7 +230,7 @@ fn check_buckets(mi: &MmIdx) -> Result<(), String> {
                         .get(offset..)
                         .is_none_or(|p| p.len() < count as usize)
                 {
-                    return Err("invalid bucket position range".into());
+                    return Err(MapError::Index("invalid bucket position range"));
                 }
             }
         }

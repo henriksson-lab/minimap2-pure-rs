@@ -6,9 +6,9 @@ use std::arch::x86_64::*;
 
 use std::cell::RefCell;
 
+use super::ksw2::{exceeds_zdrop, KswError, KswResult};
 #[cfg(target_arch = "x86_64")]
-use super::ksw2::{push_cigar_fn, KSW_NEG_INF};
-use super::ksw2::{KswError, KswResult};
+use super::ksw2::{push_cigar_fn, query_end_wins, KSW_NEG_INF};
 use crate::flags::KswFlags;
 
 // Thread-local scratch buffers for KSW2 kernels.
@@ -29,7 +29,7 @@ fn ksw_apply_zdrop_rot(ez: &mut KswResult, h: i32, r: i32, t: i32, zdrop: i32, e
         let tl = t - ez.max_t;
         let ql = (r - t) - ez.max_q;
         let l = if tl > ql { tl - ql } else { ql - tl };
-        if zdrop >= 0 && ez.max - h > zdrop + l * e as i32 {
+        if exceeds_zdrop(ez.max, h, zdrop, l, e) {
             ez.zdropped = true;
             return true;
         }
@@ -158,7 +158,7 @@ pub fn has_avx2() -> bool {
 /// Uses rotated-band DP with SSE2 16-way byte parallelism.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
-unsafe fn extz2_sse2(
+unsafe fn extz2_sse2<const RIGHT: bool>(
     query: &[u8],
     target: &[u8],
     m: i8,
@@ -223,12 +223,11 @@ unsafe fn extz2_sse2(
     if scratch_i32.len() < total_i32 {
         scratch_i32.resize(total_i32, 0);
     }
-    // Zero only DP arrays (u,v,x,y) and qr/sf padding; s and bt don't need zeroing
-    let dp_end = 5 * bsz;
-    scratch[..dp_end].fill(0);
-    // Zero qr and sf sections (padding beyond actual data must be 0)
-    let qr_start = 5 * bsz + bt_size;
-    scratch[qr_start..qr_start + qr_sz + sf_sz].fill(0);
+    let raw_base = scratch.as_mut_ptr();
+    let dp_base = raw_base.add(raw_base.align_offset(16));
+    std::ptr::write_bytes(dp_base, 0, 5 * bsz);
+    let qr_off = 5 * bsz + bt_size;
+    std::ptr::write_bytes(dp_base.add(qr_off), 0, qr_sz + sf_sz);
     // Initialize i32 scratch
     if h_sz > 0 {
         scratch_i32[..h_sz].fill(KSW_NEG_INF);
@@ -237,8 +236,6 @@ unsafe fn extz2_sse2(
         scratch_i32[h_sz..h_sz + 2 * off_size].fill(0);
     }
 
-    let raw_base = scratch.as_mut_ptr();
-    let dp_base = (((raw_base as usize) + 15) & !15usize) as *mut u8;
     let (u, v, x, y, s) = (
         std::slice::from_raw_parts_mut(dp_base, bsz),
         std::slice::from_raw_parts_mut(dp_base.add(bsz), bsz),
@@ -247,7 +244,6 @@ unsafe fn extz2_sse2(
         std::slice::from_raw_parts_mut(dp_base.add(4 * bsz), bsz),
     );
     let bt = std::slice::from_raw_parts_mut(dp_base.add(5 * bsz), bt_size);
-    let qr_off = 5 * bsz + bt_size;
     let sf_off = qr_off + qr_sz;
 
     let (h_arr, off_rest) = scratch_i32[..h_sz + 2 * off_size].split_at_mut(h_sz);
@@ -255,14 +251,13 @@ unsafe fn extz2_sse2(
     let mut h0: i32 = 0;
     let mut last_h0_t: i32 = 0;
 
-    // Reversed query with front padding (qrr can be negative)
-    for i in 0..qlen as usize {
-        scratch[qr_off + qr_pad + i] = query[qlen as usize - 1 - i];
+    // Reversed query with front padding (qrr can be negative).
+    let qr_base = dp_base.add(qr_off + qr_pad);
+    for (i, &base) in query.iter().rev().enumerate() {
+        *qr_base.add(i) = base;
     }
-    let qr_base = scratch.as_ptr().add(qr_off + qr_pad);
-
-    scratch[sf_off..sf_off + tlen as usize].copy_from_slice(target);
-    let sf_ptr = scratch.as_ptr().add(sf_off);
+    let sf_ptr = dp_base.add(sf_off);
+    std::ptr::copy_nonoverlapping(target.as_ptr(), sf_ptr, target.len());
 
     // SSE constants
     let zero_ = _mm_setzero_si128();
@@ -348,15 +343,10 @@ unsafe fn extz2_sse2(
                 t += 16;
             }
         } else {
-            for t in st0 as usize..=en0 as usize {
-                let si = if t < sf_sz { scratch[sf_off + t] } else { 0 } as usize;
-                let qidx = qrr + t as i32;
-                let qi = if qidx >= -(qr_pad as i32) && qidx < qlen {
-                    *qr_base.offset(qidx as isize)
-                } else {
-                    0
-                } as usize;
-                s[t] = mat[si * m as usize + qi] as u8;
+            for t in st0..=en0 {
+                let target_base = target[t as usize] as usize;
+                let query_base = query[(r - t) as usize] as usize;
+                *sp.add(t as usize) = mat[target_base * m as usize + query_base] as u8;
             }
         }
 
@@ -397,7 +387,7 @@ unsafe fn extz2_sse2(
                 _mm_storeu_si128(yp.add(p) as *mut __m128i, _mm_and_si128(b2, tmp));
             }
         } else {
-            // CIGAR left-alignment path (C lines 179-204)
+            // Match C gap ties and continuation bits in each traceback direction.
             off_a[r as usize] = st;
             off_e[r as usize] = en;
             for t in st_ as usize..=en_ as usize {
@@ -416,11 +406,19 @@ unsafe fn extz2_sse2(
                 let ut = _mm_loadu_si128(up.add(p) as *const __m128i);
                 let b = _mm_add_epi8(_mm_loadu_si128(yp.add(p) as *const __m128i), ut);
                 // d vector for backtrack (left-alignment, SSE2 path)
-                let mut d = _mm_and_si128(_mm_cmpgt_epi8(a, z), flag1_);
+                let mut d = if RIGHT {
+                    _mm_andnot_si128(_mm_cmpgt_epi8(z, a), flag1_)
+                } else {
+                    _mm_and_si128(_mm_cmpgt_epi8(a, z), flag1_)
+                };
                 z = _mm_and_si128(z, _mm_cmpgt_epi8(z, zero_));
                 z = _mm_max_epu8(z, a);
-                let tmp = _mm_cmpgt_epi8(b, z);
-                d = _mm_or_si128(_mm_andnot_si128(tmp, d), _mm_and_si128(tmp, flag2_));
+                let take_b = if RIGHT {
+                    _mm_cmpeq_epi8(_mm_cmpgt_epi8(z, b), zero_)
+                } else {
+                    _mm_cmpgt_epi8(b, z)
+                };
+                d = _mm_or_si128(_mm_andnot_si128(take_b, d), _mm_and_si128(take_b, flag2_));
                 // dp_code_block2
                 z = _mm_max_epu8(z, b);
                 z = _mm_min_epu8(z, max_sc_);
@@ -430,10 +428,18 @@ unsafe fn extz2_sse2(
                 let a2 = _mm_sub_epi8(a, zq);
                 let b2 = _mm_sub_epi8(b, zq);
                 // x, y with continuation bits
-                let tmp = _mm_cmpgt_epi8(a2, zero_);
+                let tmp = if RIGHT {
+                    _mm_cmpeq_epi8(_mm_cmpgt_epi8(zero_, a2), zero_)
+                } else {
+                    _mm_cmpgt_epi8(a2, zero_)
+                };
                 _mm_storeu_si128(xp.add(p) as *mut __m128i, _mm_and_si128(tmp, a2));
                 d = _mm_or_si128(d, _mm_and_si128(tmp, flag8_));
-                let tmp = _mm_cmpgt_epi8(b2, zero_);
+                let tmp = if RIGHT {
+                    _mm_cmpeq_epi8(_mm_cmpgt_epi8(zero_, b2), zero_)
+                } else {
+                    _mm_cmpgt_epi8(b2, zero_)
+                };
                 _mm_storeu_si128(yp.add(p) as *mut __m128i, _mm_and_si128(tmp, b2));
                 d = _mm_or_si128(d, _mm_and_si128(tmp, flag16_));
                 _mm_storeu_si128(bt.as_mut_ptr().add(pr_off) as *mut __m128i, d);
@@ -522,7 +528,7 @@ unsafe fn extz2_sse2(
                 ez.max_q = r - max_t;
             } else if max_t >= ez.max_t && r - max_t >= ez.max_q {
                 let l = ((max_t - ez.max_t) - ((r - max_t) - ez.max_q)).abs();
-                if zdrop >= 0 && ez.max - max_h > zdrop + l * e as i32 {
+                if exceeds_zdrop(ez.max, max_h, zdrop, l, e) {
                     ez.zdropped = true;
                     break;
                 }
@@ -552,22 +558,15 @@ unsafe fn extz2_sse2(
                     last_h0_t += 1;
                     h0 += *u8p.add(last_h0_t as usize) as i32 - qe;
                 }
-                if flag.contains(KswFlags::APPROX_DROP) && zdrop >= 0 {
-                    if h0 > ez.max as i32 {
-                        ez.max = h0;
-                        ez.max_t = last_h0_t;
-                        ez.max_q = r - last_h0_t;
-                    } else if last_h0_t >= ez.max_t && r - last_h0_t >= ez.max_q {
-                        let l = ((last_h0_t - ez.max_t) - ((r - last_h0_t) - ez.max_q)).abs();
-                        if ez.max - h0 > zdrop + l * e as i32 {
-                            ez.zdropped = true;
-                            break;
-                        }
-                    }
-                }
             } else {
                 h0 = *v8p as i32 - qe - qe;
                 last_h0_t = 0;
+            }
+            if r > 0
+                && flag.contains(KswFlags::APPROX_DROP)
+                && ksw_apply_zdrop_rot(&mut ez, h0, r, last_h0_t, zdrop, e)
+            {
+                break;
             }
             if r == qlen + tlen - 2 && en0 == tlen - 1 {
                 ez.score = h0;
@@ -577,25 +576,13 @@ unsafe fn extz2_sse2(
         last_en = en;
     }
 
-    // Finalize (C lines 298-311)
-    if ez.score == KSW_NEG_INF && !approx_max {
-        // score wasn't set — compute from mte/mqe
-        let mut sc = KSW_NEG_INF;
-        if ez.mqe > KSW_NEG_INF / 2 && ez.mqe_t == tlen - 1 {
-            sc = ez.mqe;
-        }
-        if ez.mte > KSW_NEG_INF / 2 && ez.mte_q == qlen - 1 && ez.mte > sc {
-            sc = ez.mte;
-        }
-        ez.score = sc;
-    }
     // Backtrack (C lines 300-311, ksw2.h lines 130-162)
     if with_cigar {
         let is_rev = flag.contains(KswFlags::REV_CIGAR);
         let is_extz = flag.contains(KswFlags::EXTZ_ONLY);
         let (i0, j0) = if !ez.zdropped && !is_extz {
             (tlen - 1, qlen - 1)
-        } else if !ez.zdropped && is_extz && ez.mqe + end_bonus > ez.max as i32 {
+        } else if !ez.zdropped && is_extz && query_end_wins(&ez, end_bonus) {
             ez.reach_end = true;
             (ez.mqe_t, qlen - 1)
         } else if ez.max_t >= 0 && ez.max_q >= 0 {
@@ -773,7 +760,7 @@ unsafe fn extd2_sse2(
     }
 
     let raw_base = scratch.as_mut_ptr();
-    let dp_base = (((raw_base as usize) + 15) & !15usize) as *mut u8;
+    let dp_base = raw_base.add(raw_base.align_offset(16));
     // Fill u,v,x,y with nqe
     std::ptr::write_bytes(dp_base, nqe as u8, 4 * bsz);
     // Fill x2,y2 with nq2e2
@@ -900,7 +887,7 @@ unsafe fn extd2_sse2(
 
         // Score computation (same as single-gap)
         let qrr = qlen - 1 - r; // can be negative; qrr + t is always >= 0 within the band
-        {
+        if !flag.contains(KswFlags::GENERIC_SC) {
             let mut t = st0 as usize;
             while t as i32 <= en0 {
                 let sq = _mm_loadu_si128(sf_ptr.add(t) as *const __m128i);
@@ -911,6 +898,12 @@ unsafe fn extd2_sse2(
                 let tmp = _mm_or_si128(_mm_andnot_si128(mask, tmp), _mm_and_si128(mask, sc_n_));
                 _mm_storeu_si128(sp.add(t) as *mut __m128i, tmp);
                 t += 16;
+            }
+        } else {
+            for t in st0..=en0 {
+                let target_base = target[t as usize] as usize;
+                let query_base = query[(r - t) as usize] as usize;
+                *sp.add(t as usize) = mat[target_base * m as usize + query_base] as u8;
             }
         }
 
@@ -1184,7 +1177,7 @@ unsafe fn extd2_sse2(
                 ez.max_q = r - max_t;
             } else if max_t >= ez.max_t && r - max_t >= ez.max_q {
                 let l = ((max_t - ez.max_t) - ((r - max_t) - ez.max_q)).abs();
-                if zdrop >= 0 && ez.max - max_h > zdrop + l * e2 as i32 {
+                if exceeds_zdrop(ez.max, max_h, zdrop, l, e2) {
                     ez.zdropped = true;
                     break;
                 }
@@ -1213,22 +1206,14 @@ unsafe fn extd2_sse2(
                     last_h0_t += 1;
                     h0 += *u8p.add(last_h0_t as usize) as i32;
                 }
-                if flag.contains(KswFlags::APPROX_DROP) && zdrop >= 0 {
-                    if h0 > ez.max as i32 {
-                        ez.max = h0;
-                        ez.max_t = last_h0_t;
-                        ez.max_q = r - last_h0_t;
-                    } else if last_h0_t >= ez.max_t && r - last_h0_t >= ez.max_q {
-                        let l = ((last_h0_t - ez.max_t) - ((r - last_h0_t) - ez.max_q)).abs();
-                        if ez.max - h0 > zdrop + l * e2 as i32 {
-                            ez.zdropped = true;
-                            break;
-                        }
-                    }
-                }
             } else {
                 h0 = *v8p as i32 - qe;
                 last_h0_t = 0;
+            }
+            if flag.contains(KswFlags::APPROX_DROP)
+                && ksw_apply_zdrop_rot(&mut ez, h0, r, last_h0_t, zdrop, e2)
+            {
+                break;
             }
             if r == qlen + tlen - 2 && en0 == tlen - 1 {
                 ez.score = h0;
@@ -1238,24 +1223,13 @@ unsafe fn extd2_sse2(
         last_en = en;
     }
 
-    // Finalize
-    if ez.score == KSW_NEG_INF && !approx_max {
-        let mut sc = KSW_NEG_INF;
-        if ez.mqe > KSW_NEG_INF / 2 && ez.mqe_t == tlen - 1 {
-            sc = ez.mqe;
-        }
-        if ez.mte > KSW_NEG_INF / 2 && ez.mte_q == qlen - 1 && ez.mte > sc {
-            sc = ez.mte;
-        }
-        ez.score = sc;
-    }
     // Backtrack (same as single-gap — uses rotated coordinates)
     if with_cigar {
         let is_rev = flag.contains(KswFlags::REV_CIGAR);
         let is_extz = flag.contains(KswFlags::EXTZ_ONLY);
         let (i0, j0) = if !ez.zdropped && !is_extz {
             (tlen - 1, qlen - 1)
-        } else if !ez.zdropped && is_extz && ez.mqe + end_bonus > ez.max as i32 {
+        } else if !ez.zdropped && is_extz && query_end_wins(&ez, end_bonus) {
             ez.reach_end = true;
             (ez.mqe_t, qlen - 1)
         } else if ez.max_t >= 0 && ez.max_q >= 0 {
@@ -1379,7 +1353,7 @@ unsafe fn score_track_tail(
         ez.max_q = r - max_t;
     } else if max_t >= ez.max_t && r - max_t >= ez.max_q {
         let l = ((max_t - ez.max_t) - ((r - max_t) - ez.max_q)).abs();
-        if zdrop >= 0 && ez.max - max_h > zdrop + l * e2 as i32 {
+        if exceeds_zdrop(ez.max, max_h, zdrop, l, e2) {
             ez.zdropped = true;
             return true;
         }
@@ -1647,7 +1621,7 @@ unsafe fn extd2_sse41_inner<const WITH_CIGAR: bool, const HAS_AVX2: bool>(
     }
 
     let raw_base = scratch.as_mut_ptr();
-    let dp_base = (((raw_base as usize) + 15) & !15usize) as *mut u8;
+    let dp_base = raw_base.add(raw_base.align_offset(16));
     std::ptr::write_bytes(dp_base, nqe as u8, 4 * bsz);
     std::ptr::write_bytes(dp_base.add(4 * bsz), nq2e2 as u8, 2 * bsz);
     std::ptr::write_bytes(dp_base.add(6 * bsz), 0, bsz);
@@ -1776,7 +1750,7 @@ unsafe fn extd2_sse41_inner<const WITH_CIGAR: bool, const HAS_AVX2: bool>(
         }
 
         let qrr = qlen - 1 - r;
-        {
+        if !flag.contains(KswFlags::GENERIC_SC) {
             let mut t = st0 as usize;
             while t as i32 <= en0 {
                 let sq = _mm_loadu_si128(sf_ptr.add(t) as *const __m128i);
@@ -1787,6 +1761,12 @@ unsafe fn extd2_sse41_inner<const WITH_CIGAR: bool, const HAS_AVX2: bool>(
                 let tmp = _mm_blendv_epi8(tmp, sc_n_, mask);
                 _mm_storeu_si128(sp.add(t) as *mut __m128i, tmp);
                 t += 16;
+            }
+        } else {
+            for t in st0..=en0 {
+                let target_base = target[t as usize] as usize;
+                let query_base = query[(r - t) as usize] as usize;
+                *sp.add(t as usize) = mat[target_base * m as usize + query_base] as u8;
             }
         }
 
@@ -2040,22 +2020,14 @@ unsafe fn extd2_sse41_inner<const WITH_CIGAR: bool, const HAS_AVX2: bool>(
                     last_h0_t += 1;
                     h0 += *u8p.add(last_h0_t as usize) as i32;
                 }
-                if flag.contains(KswFlags::APPROX_DROP) && zdrop >= 0 {
-                    if h0 > ez.max as i32 {
-                        ez.max = h0;
-                        ez.max_t = last_h0_t;
-                        ez.max_q = r - last_h0_t;
-                    } else if last_h0_t >= ez.max_t && r - last_h0_t >= ez.max_q {
-                        let l = ((last_h0_t - ez.max_t) - ((r - last_h0_t) - ez.max_q)).abs();
-                        if ez.max - h0 > zdrop + l * e2 as i32 {
-                            ez.zdropped = true;
-                            break;
-                        }
-                    }
-                }
             } else {
                 h0 = *v8p as i32 - qe;
                 last_h0_t = 0;
+            }
+            if flag.contains(KswFlags::APPROX_DROP)
+                && ksw_apply_zdrop_rot(&mut ez, h0, r, last_h0_t, zdrop, e2)
+            {
+                break;
             }
             if r == qlen + tlen - 2 && en0 == tlen - 1 {
                 ez.score = h0;
@@ -2065,25 +2037,13 @@ unsafe fn extd2_sse41_inner<const WITH_CIGAR: bool, const HAS_AVX2: bool>(
         last_en = en;
     }
 
-    // Finalize
-    if ez.score == KSW_NEG_INF && !approx_max {
-        let mut sc = KSW_NEG_INF;
-        if ez.mqe > KSW_NEG_INF / 2 && ez.mqe_t == tlen - 1 {
-            sc = ez.mqe;
-        }
-        if ez.mte > KSW_NEG_INF / 2 && ez.mte_q == qlen - 1 && ez.mte > sc {
-            sc = ez.mte;
-        }
-        ez.score = sc;
-    }
-    // Do NOT set reach_end here — C only sets it in the EXTZ_ONLY backtrace path
     // Backtrack
     if WITH_CIGAR {
         let is_rev = flag.contains(KswFlags::REV_CIGAR);
         let is_extz = flag.contains(KswFlags::EXTZ_ONLY);
         let (i0, j0) = if !ez.zdropped && !is_extz {
             (tlen - 1, qlen - 1)
-        } else if !ez.zdropped && is_extz && ez.mqe + end_bonus > ez.max as i32 {
+        } else if !ez.zdropped && is_extz && query_end_wins(&ez, end_bonus) {
             ez.reach_end = true;
             (ez.mqe_t, qlen - 1)
         } else if ez.max_t >= 0 && ez.max_q >= 0 {
@@ -2433,14 +2393,10 @@ unsafe fn exts2_sse2(
     //   donor, acceptor → -sp[3] (init to default penalty; will be overwritten)
     //   s → 0               (zeroed; gets populated per anti-diagonal)
     let raw_base = scratch.as_mut_ptr();
-    let dp_base = (((raw_base as usize) + 15) & !15usize) as *mut u8;
+    let dp_base = raw_base.add(raw_base.align_offset(16));
     std::ptr::write_bytes(dp_base, nqe as u8, 4 * bsz);
     std::ptr::write_bytes(dp_base.add(4 * bsz), nq2 as u8, bsz);
-    let sp_default = if flag.contains(KswFlags::SPLICE_CMPLX) {
-        ((30.0 / 3.0) + 0.499) as i32
-    } else {
-        noncan as i32
-    };
+    let sp_default = super::ksw2::splice_default_penalty(i32::from(noncan), flag);
     let neg_sp = (-sp_default) as i8;
     std::ptr::write_bytes(dp_base.add(5 * bsz), neg_sp as u8, 2 * bsz);
     std::ptr::write_bytes(dp_base.add(7 * bsz), 0, bsz);
@@ -2854,7 +2810,7 @@ unsafe fn exts2_sse2(
                 _mm_store_si128(x2.add(tp), _mm_sub_epi8(don, q2_));
             }
         } else if !flag.contains(KswFlags::RIGHT) {
-            let pr = p.add(r as usize * n_col_).sub(st_ as usize);
+            let row = p.add(r as usize * n_col_);
             for t in st_..=en_ {
                 let tp = t as usize;
                 let mut z = _mm_load_si128(s.add(tp));
@@ -2905,10 +2861,10 @@ unsafe fn exts2_sse2(
                 tmp2 = _mm_or_si128(_mm_andnot_si128(tmp, tmp2), _mm_and_si128(tmp, a2));
                 _mm_store_si128(x2.add(tp), _mm_sub_epi8(tmp2, q2_));
                 d = _mm_or_si128(d, _mm_and_si128(tmp, flag32_));
-                _mm_store_si128(pr.add(tp), d);
+                _mm_store_si128(row.add((t - st_) as usize), d);
             }
         } else {
-            let pr = p.add(r as usize * n_col_).sub(st_ as usize);
+            let row = p.add(r as usize * n_col_);
             for t in st_..=en_ {
                 let tp = t as usize;
                 let mut z = _mm_load_si128(s.add(tp));
@@ -2959,7 +2915,7 @@ unsafe fn exts2_sse2(
                 tmp2 = _mm_or_si128(_mm_andnot_si128(tmp, a2), _mm_and_si128(tmp, tmp2));
                 _mm_store_si128(x2.add(tp), _mm_sub_epi8(tmp2, q2_));
                 d = _mm_or_si128(d, _mm_andnot_si128(tmp, flag32_));
-                _mm_store_si128(pr.add(tp), d);
+                _mm_store_si128(row.add((t - st_) as usize), d);
             }
         }
 
@@ -3030,7 +2986,7 @@ unsafe fn exts2_sse2(
                 ez.mqe = *h_arr.add(st0 as usize);
                 ez.mqe_t = st0;
             }
-            if zdrop >= 0 && ksw_apply_zdrop_rot(&mut ez, max_h, r, max_t, zdrop, 0) {
+            if ksw_apply_zdrop_rot(&mut ez, max_h, r, max_t, zdrop, 0) {
                 break;
             }
             if r == qlen + tlen - 2 && en0 == tlen - 1 {
@@ -3087,7 +3043,9 @@ unsafe fn exts2_sse2(
                 qlen - 1,
                 tlen - 1,
             );
-        } else if !ez.zdropped && flag.contains(KswFlags::EXTZ_ONLY) && ez.mqe + end_bonus > ez.max
+        } else if !ez.zdropped
+            && flag.contains(KswFlags::EXTZ_ONLY)
+            && query_end_wins(&ez, end_bonus)
         {
             ez.reach_end = true;
             ez.cigar = backtrack_rotated(
@@ -3207,14 +3165,10 @@ unsafe fn exts2_sse41(
     }
 
     let raw_base = scratch.as_mut_ptr();
-    let dp_base = (((raw_base as usize) + 15) & !15usize) as *mut u8;
+    let dp_base = raw_base.add(raw_base.align_offset(16));
     std::ptr::write_bytes(dp_base, nqe as u8, 4 * bsz);
     std::ptr::write_bytes(dp_base.add(4 * bsz), nq2 as u8, bsz);
-    let sp_default = if flag.contains(KswFlags::SPLICE_CMPLX) {
-        ((30.0 / 3.0) + 0.499) as i32
-    } else {
-        noncan as i32
-    };
+    let sp_default = super::ksw2::splice_default_penalty(i32::from(noncan), flag);
     let neg_sp = (-sp_default) as i8;
     std::ptr::write_bytes(dp_base.add(5 * bsz), neg_sp as u8, 2 * bsz);
     std::ptr::write_bytes(dp_base.add(7 * bsz), 0, bsz);
@@ -3610,7 +3564,7 @@ unsafe fn exts2_sse41(
                 _mm_store_si128(x2.add(tp), _mm_sub_epi8(don, q2_));
             }
         } else if !flag.contains(KswFlags::RIGHT) {
-            let pr = p.add(r as usize * n_col_).sub(st_ as usize);
+            let row = p.add(r as usize * n_col_);
             for t in st_..=en_ {
                 let tp = t as usize;
                 let z = _mm_load_si128(s.add(tp));
@@ -3656,10 +3610,10 @@ unsafe fn exts2_sse41(
                 let don = _mm_blendv_epi8(_mm_load_si128(donor.add(tp)), a2, tmp);
                 _mm_store_si128(x2.add(tp), _mm_sub_epi8(don, q2_));
                 d = _mm_or_si128(d, _mm_and_si128(tmp, flag32_));
-                _mm_store_si128(pr.add(tp), d);
+                _mm_store_si128(row.add((t - st_) as usize), d);
             }
         } else {
-            let pr = p.add(r as usize * n_col_).sub(st_ as usize);
+            let row = p.add(r as usize * n_col_);
             for t in st_..=en_ {
                 let tp = t as usize;
                 let z = _mm_load_si128(s.add(tp));
@@ -3705,7 +3659,7 @@ unsafe fn exts2_sse41(
                 let don = _mm_blendv_epi8(a2, _mm_load_si128(donor.add(tp)), tmp);
                 _mm_store_si128(x2.add(tp), _mm_sub_epi8(don, q2_));
                 d = _mm_or_si128(d, _mm_andnot_si128(tmp, flag32_));
-                _mm_store_si128(pr.add(tp), d);
+                _mm_store_si128(row.add((t - st_) as usize), d);
             }
         }
 
@@ -3772,7 +3726,7 @@ unsafe fn exts2_sse41(
                 ez.mqe = *h_arr.add(st0 as usize);
                 ez.mqe_t = st0;
             }
-            if zdrop >= 0 && ksw_apply_zdrop_rot(&mut ez, max_h, r, max_t, zdrop, 0) {
+            if ksw_apply_zdrop_rot(&mut ez, max_h, r, max_t, zdrop, 0) {
                 break;
             }
             if r == qlen + tlen - 2 && en0 == tlen - 1 {
@@ -3829,7 +3783,9 @@ unsafe fn exts2_sse41(
                 qlen - 1,
                 tlen - 1,
             );
-        } else if !ez.zdropped && flag.contains(KswFlags::EXTZ_ONLY) && ez.mqe + end_bonus > ez.max
+        } else if !ez.zdropped
+            && flag.contains(KswFlags::EXTZ_ONLY)
+            && query_end_wins(&ez, end_bonus)
         {
             ez.reach_end = true;
             ez.cigar = backtrack_rotated(
@@ -4007,7 +3963,13 @@ pub fn try_ksw_extz2_dispatch(
             return Err(KswError::Gap);
         }
         let w = w.min(query.len().max(target.len()) as i32);
-        let ez = unsafe { extz2_sse2(query, target, m, mat, q, e, w, zdrop, end_bonus, flag) };
+        let ez = unsafe {
+            if flag.contains(KswFlags::RIGHT) {
+                extz2_sse2::<true>(query, target, m, mat, q, e, w, zdrop, end_bonus, flag)
+            } else {
+                extz2_sse2::<false>(query, target, m, mat, q, e, w, zdrop, end_bonus, flag)
+            }
+        };
         return Ok(ez);
     }
     super::ksw2::try_ksw_extz2(query, target, m, mat, q, e, w, zdrop, end_bonus, flag)
@@ -4017,6 +3979,24 @@ pub fn try_ksw_extz2_dispatch(
 mod tests {
     use super::*;
     use crate::align::score::gen_simple_mat;
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn dual_simd_respects_transition_scoring_and_exact_drop() {
+        let mut mat = Vec::new();
+        crate::align::score::gen_ts_mat(5, &mut mat, 2, 6, 4, 1);
+        let flags = KswFlags::GENERIC_SC;
+        let result =
+            try_ksw_extd2_dispatch(&[0], &[2], 5, &mat, 10, 2, 50, 1, -1, -1, 0, flags).unwrap();
+        assert_eq!(result.score, -4);
+        let sse2 = unsafe { extd2_sse2(&[0], &[2], 5, &mat, 10, 2, 50, 1, -1, -1, 0, flags) };
+        assert_eq!(sse2.score, -4);
+
+        let result =
+            try_ksw_extd2_dispatch(&[0], &[2], 5, &mat, 10, 2, 50, 1, 7, 0, 0, flags).unwrap();
+        assert!(result.zdropped);
+        assert_eq!(result.score, KSW_NEG_INF);
+    }
 
     #[test]
     fn test_simd_score_matches_scalar() {

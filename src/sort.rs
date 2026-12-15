@@ -93,7 +93,8 @@ fn radix_sort_mm128_x(data: &mut [Mm128], shift: u32) {
 /// # Parameters
 /// * `data` - slice sorted in-place in ascending order
 pub fn radix_sort_u64(data: &mut [u64]) {
-    if data.len() < 256 {
+    // The radix path stores bucket counts and offsets in u32.
+    if data.len() < 256 || data.len() > u32::MAX as usize {
         data.sort_unstable();
         return;
     }

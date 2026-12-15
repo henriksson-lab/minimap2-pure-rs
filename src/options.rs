@@ -461,8 +461,16 @@ pub fn check_opt(io: &IdxOpt, mo: &MapOpt) -> Result<(), String> {
     if mo.flag.contains(MapFlags::FOR_ONLY) && mo.flag.contains(MapFlags::REV_ONLY) {
         return Err("--for-only and --rev-only can't be applied at the same time".into());
     }
-    if mo.e <= 0 || mo.q <= 0 {
-        return Err("-O and -E must be positive".into());
+    if !(1..=127).contains(&mo.a)
+        || !(1..=127).contains(&mo.b)
+        || [mo.transition, mo.noncan, mo.junc_bonus, mo.junc_pen]
+            .iter()
+            .any(|score| !(-127..=127).contains(score))
+    {
+        return Err("scoring parameters exceed the signed 8-bit alignment range".into());
+    }
+    if mo.e <= 0 || mo.q <= 0 || mo.e2 < 0 || mo.q2 <= 0 {
+        return Err("O1, O2 and E1 must be positive and E2 must be nonnegative".into());
     }
     let gap1 = i64::from(mo.q) + i64::from(mo.e);
     let gap2 = i64::from(mo.q2) + i64::from(mo.e2);
@@ -471,6 +479,9 @@ pub fn check_opt(io: &IdxOpt, mo: &MapOpt) -> Result<(), String> {
     }
     if gap1 + gap2 > 127 {
         return Err("scoring system violating ({-O}+{-E})+({-O2}+{-E2}) <= 127".into());
+    }
+    if mo.flag.contains(MapFlags::SPLICE) && i64::from(mo.q2) <= gap1 {
+        return Err("splice alignment requires O2 > O1+E1".into());
     }
     if mo.sc_ambi < 0 || mo.sc_ambi >= mo.b {
         return Err("--score-N should be within [0,{-B})".into());

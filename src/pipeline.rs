@@ -157,7 +157,9 @@ pub fn map_file_paf(mi: &MmIdx, opt: &MapOpt, path: &str, n_threads: usize) -> i
     map_file_paf_to(mi, opt, path, n_threads, &mut stdout_writer())
 }
 
-pub(crate) fn map_file_paf_to(
+/// Map a query file to PAF using a caller-supplied writer.
+/// The writer is flushed on success. Input and output I/O errors are returned.
+pub fn map_file_paf_to(
     mi: &MmIdx,
     opt: &MapOpt,
     path: &str,
@@ -310,7 +312,10 @@ pub fn map_file_sam_no_hdr(
     map_file_sam_to(mi, opt, path, n_threads, rg, None, &mut stdout_writer())
 }
 
-pub(crate) fn map_file_sam_to(
+/// Map a query file to SAM using a caller-supplied writer.
+/// Pass the program arguments to emit a header, or `None` for records only.
+/// The writer is flushed on success. Input and output I/O errors are returned.
+pub fn map_file_sam_to(
     mi: &MmIdx,
     opt: &MapOpt,
     path: &str,
@@ -518,6 +523,8 @@ pub(crate) fn map_file_sam_split_to(
     out.flush()
 }
 
+/// Map one index part and append records for a later disk merge.
+/// The query must be a file that can be reopened for the merge.
 pub fn write_split_single_part_records(
     prefix: &str,
     part_idx: usize,
@@ -528,6 +535,18 @@ pub fn write_split_single_part_records(
 ) -> io::Result<()> {
     let mut part_opt = opt.clone();
     options::mapopt_update(&mut part_opt, mi);
+    write_split_single_part_records_with_options(prefix, part_idx, mi, &part_opt, path, n_threads)
+}
+
+pub(crate) fn write_split_single_part_records_with_options(
+    prefix: &str,
+    part_idx: usize,
+    mi: &MmIdx,
+    opt: &MapOpt,
+    path: &str,
+    n_threads: usize,
+) -> io::Result<()> {
+    require_disk_split_query_path(path)?;
     let mut fp = open_query(path, opt)?;
     let mut out = OpenOptions::new()
         .append(true)
@@ -544,7 +563,7 @@ pub fn write_split_single_part_records(
             batch
                 .par_iter()
                 .map(|rec| {
-                    let result = map::map_query(mi, &part_opt, &rec.name, &rec.seq);
+                    let result = map::map_query(mi, opt, &rec.name, &rec.seq);
                     split_record(result, opt.flag.contains(MapFlags::CIGAR))
                 })
                 .collect::<io::Result<_>>()
@@ -554,6 +573,16 @@ pub fn write_split_single_part_records(
         }
     }
     out.flush()
+}
+
+fn require_disk_split_query_path(path: &str) -> io::Result<()> {
+    if path == "-" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "disk split mapping must reopen the query file and cannot read from stdin",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn map_file_single_split_disk_to(
@@ -567,6 +596,17 @@ pub(crate) fn map_file_single_split_disk_to(
     args: &[String],
     out: &mut dyn Write,
 ) -> io::Result<()> {
+    require_disk_split_query_path(path)?;
+    let ref_tags = opt.flag.contains(MapFlags::CIGAR)
+        && opt
+            .flag
+            .intersects(MapFlags::OUT_CS | MapFlags::OUT_MD | MapFlags::OUT_DS);
+    if (ref_tags || opt.flag.contains(MapFlags::OUT_JUNC)) && mi.packed_seq.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "split output requires packed reference bases",
+        ));
+    }
     let mut readers = Vec::new();
     for part in 0..n_parts {
         let mut reader =
@@ -614,6 +654,10 @@ pub(crate) fn map_file_single_split_disk_to(
                 records.push(record);
             }
             let result = merge_split_results(&records, &rid_shifts, opt, mi.k, rec.l_seq)?;
+            for r in &result.regs {
+                crate::format::validate_record_bounds(mi, r, rec.l_seq as i32, opt.flag)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            }
             if opt.flag.contains(MapFlags::OUT_SAM) {
                 let mut lines = Vec::new();
                 format_single_sam_records(mi, opt, rec, &result, rg_id.as_deref(), &mut lines);
@@ -640,6 +684,7 @@ pub(crate) fn map_file_single_split_disk_to(
     out.flush()
 }
 
+/// Merge on-disk records written for a query file that can be reopened.
 pub fn map_file_single_split_disk(
     mi: &MmIdx,
     prefix: &str,
@@ -1288,6 +1333,21 @@ fn map_fragment_results(
     split_refs: Option<SplitRefs<'_>>,
     frag: &Fragment,
 ) -> io::Result<Vec<map::MapResult>> {
+    if frag.records.len() > crate::types::MM_MAX_SEG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many query segments in fragment",
+        ));
+    }
+    if frag.records.is_empty() {
+        return Ok(Vec::new());
+    }
+    if frag.records.len() > 1 && opt.flag.contains(MapFlags::QSTRAND) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "QSTRAND requires a single query segment",
+        ));
+    }
     if frag.records.len() == 1 {
         let rec = &frag.records[0];
         return Ok(vec![match split_refs {
@@ -1301,13 +1361,7 @@ fn map_fragment_results(
     let mut oriented = Vec::with_capacity(frag.records.len());
     let mut revcomped = Vec::with_capacity(frag.records.len());
     for (i, rec) in frag.records.iter().enumerate() {
-        let rev = if i == 0 {
-            (opt.pe_ori >> 1) & 1 != 0
-        } else if i == 1 {
-            opt.pe_ori & 1 != 0
-        } else {
-            false
-        };
+        let rev = frag.records.len() == 2 && ((opt.pe_ori >> (1 - i)) & 1 != 0);
         let mut seq = rec.seq.clone();
         if rev {
             seq::revcomp_ascii(&mut seq);
@@ -1333,7 +1387,7 @@ fn map_fragment_results(
         }
         return Ok(results);
     }
-    let qname = strip_pe_suffix(&frag.records[0].name);
+    let qname = &frag.records[0].name;
     let mut results = match split_refs {
         Some((parts, part_opts, shifts)) => {
             map_split_fragment_queries(parts, part_opts, shifts, opt, qname, &qseqs)?
@@ -1363,7 +1417,6 @@ fn map_pair_queries(
     opt: &MapOpt,
     qname0: &str,
     qname1: &str,
-    frag_qname: &str,
     qseqs: &[&[u8]],
 ) -> Vec<map::MapResult> {
     if opt.flag.contains(MapFlags::INDEPEND_SEG) {
@@ -1372,7 +1425,7 @@ fn map_pair_queries(
             map::map_query(mi, opt, qname1, qseqs[1]),
         ]
     } else {
-        map::map_frag_queries(mi, opt, frag_qname, qseqs)
+        map::map_frag_queries(mi, opt, qname0, qseqs)
     }
 }
 
@@ -1749,7 +1802,6 @@ pub fn map_file_interleaved_pe_sam(
                         opt,
                         &rec1.name,
                         &rec2.name,
-                        base_name,
                         &[seq1.as_ref(), seq2.as_ref()],
                     );
                     let mut res1 = frag_results.remove(0);
@@ -1864,7 +1916,7 @@ pub fn map_file_interleaved_pe_sam_split(
                         &part_opts,
                         &rid_shifts,
                         opt,
-                        base_name,
+                        &rec1.name,
                         &[seq1.as_ref(), seq2.as_ref()],
                     )?;
                     let mut res1 = frag_results.remove(0);
@@ -2009,7 +2061,6 @@ fn map_file_pe_sam_records<W: Write>(
                         opt,
                         &rec1.name,
                         &rec2.name,
-                        &rec1.name,
                         &[seq1.as_ref(), seq2.as_ref()],
                     );
                     let mut res1 = frag_results.remove(0);
@@ -2759,7 +2810,6 @@ fn append_pair_paf_into(
         opt,
         &rec1.name,
         &rec2.name,
-        &rec1.name,
         &[seq1.as_ref(), seq2.as_ref()],
     );
     let mut results = frag_results.into_iter();
@@ -2953,7 +3003,7 @@ pub fn map_file_interleaved_pe_paf_split(
                         &part_opts,
                         &rid_shifts,
                         opt,
-                        base_name,
+                        &rec1.name,
                         &[seq1.as_ref(), seq2.as_ref()],
                     )?;
                     let mut res1 = frag_results.remove(0);
@@ -3256,6 +3306,36 @@ mod tests {
             map_file_single_split_disk(&mi, prefix, 1, &opt, query.to_str().unwrap(), 1, None, &[])
                 .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn disk_split_requires_reopenable_queries_and_reference_bases_for_tags() {
+        let mi = MmIdx::new(1, 1, 0, crate::flags::IdxFlags::NO_SEQ);
+        let mut opt = MapOpt::default();
+        let mut out = Vec::new();
+        let err = write_split_single_part_records("missing", 0, &mi, &opt, "-", 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err =
+            map_file_single_split_disk_to(&mi, "missing", 1, &opt, "-", 1, None, &[], &mut out)
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        for flag in [MapFlags::OUT_CS, MapFlags::OUT_MD, MapFlags::OUT_DS] {
+            opt.flag = flag | MapFlags::CIGAR;
+            let err = map_file_single_split_disk_to(
+                &mi,
+                "missing",
+                1,
+                &opt,
+                "query",
+                1,
+                None,
+                &[],
+                &mut out,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!(out.is_empty());
     }
 
     #[test]

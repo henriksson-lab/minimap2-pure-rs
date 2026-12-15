@@ -56,13 +56,17 @@ pub fn complement(b: u8) -> u8 {
     SEQ_COMP_TABLE[b as usize]
 }
 
-/// Complement of a 2-bit encoded base (0-3). 0↔3, 1↔2.
+/// Complement of an encoded base. 0↔3, 1↔2, and ambiguous bases map to 4.
 ///
 /// # Parameters
-/// * `c` - 2-bit base in `[0, 3]`; callers must not pass the N sentinel (4)
+/// * `c` - encoded base, including the N sentinel (4)
 #[inline]
 pub fn complement_nt4(c: u8) -> u8 {
-    3 - c
+    if c < 4 {
+        3 - c
+    } else {
+        4
+    }
 }
 
 /// Reverse complement a sequence of ASCII bases in-place.
@@ -83,10 +87,10 @@ pub fn revcomp_ascii(seq: &mut [u8]) {
     }
 }
 
-/// Reverse complement a sequence of 2-bit encoded bases (0-3).
+/// Reverse complement a sequence of encoded bases, preserving the N sentinel.
 ///
 /// # Parameters
-/// * `seq` - 2-bit bases (0-3); complemented and reversed in place
+/// * `seq` - encoded bases (0-4); complemented and reversed in place
 pub fn revcomp_nt4(seq: &mut [u8]) {
     let n = seq.len();
     for i in 0..n / 2 {
@@ -131,6 +135,22 @@ pub mod packed {
     #[inline]
     pub fn seq4_get(s: &[u32], i: usize) -> u8 {
         ((s[i >> 3] >> ((i & 7) << 2)) & 0xf) as u8
+    }
+
+    /// Validate nt4 values across whole words, ignoring the final padding nibbles.
+    pub(crate) fn valid_nt4(s: &[u32], len: usize) -> bool {
+        fn valid_word(word: u32) -> bool {
+            // Values 8–15 have the high bit set. Values 5–7 combine bit 2
+            // with either lower bit in the same nibble.
+            word & 0x8888_8888 == 0 && word & ((word << 1) | (word << 2)) & 0x4444_4444 == 0
+        }
+
+        let (words, tail) = (len / 8, len % 8);
+        s.get(..words)
+            .is_some_and(|full| full.iter().copied().all(valid_word))
+            && (tail == 0
+                || s.get(words)
+                    .is_some_and(|&last| valid_word(last & ((1u32 << (tail * 4)) - 1))))
     }
 
     /// Pack an ASCII sequence into 4-bit packed u32 array.
@@ -189,6 +209,13 @@ pub fn qname_same(s1: &[u8], s2: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverse_complement_preserves_ambiguous_nt4() {
+        let mut bases = [encode_base(b'A'), encode_base(b'N'), encode_base(b'C')];
+        revcomp_nt4(&mut bases);
+        assert_eq!(bases, [2, 4, 3]);
+    }
 
     #[test]
     fn test_encode_base() {

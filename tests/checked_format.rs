@@ -121,6 +121,10 @@ fn reject_bad_secondary_record_and_missing_tag_data() {
     ];
     let flags = MapFlags::empty();
     assert_eq!(
+        sam::try_write_sam_record(&a.idx, "q", b"A\tA", b"", None, 0, &[], flags, -1),
+        Err(FormatError::Query)
+    );
+    assert_eq!(
         sam::try_write_sam_record(
             &a.idx,
             "q",
@@ -157,6 +161,14 @@ fn reject_bad_unmapped_inputs() {
     assert_eq!(write(b"N", b"\xff"), Err(FormatError::Quality));
     assert_eq!(write(b"N", b"01"), Err(FormatError::Quality));
     assert!(write(b"N", b"").is_ok());
+    assert_eq!(
+        paf::try_write_paf(mi, "q\tname", 1, None, flag, -1, 0, 0, None),
+        Err(FormatError::Name)
+    );
+    assert_eq!(
+        sam::try_write_sam_record(mi, "q\nname", b"N", b"", None, 0, &[], flag, -1),
+        Err(FormatError::Name)
+    );
 
     // Even the unchecked entry point has to preserve Rust's String invariant.
     let legacy = sam::write_sam_record(mi, "q", b"\xff", b"", None, 0, &[], flag, -1);

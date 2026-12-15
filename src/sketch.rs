@@ -58,6 +58,18 @@ impl TinyQueue {
     }
 }
 
+/// Invalid input to the minimizer sketch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SketchError {
+    #[error("sketch window size {0} must be in 1..256")]
+    Window(usize),
+    #[error("sketch k-mer size {0} must be in 1..=28")]
+    Kmer(usize),
+    #[error("sequence positions exceed the sketch's 31-bit coordinate field")]
+    Length,
+}
+
 #[allow(clippy::needless_range_loop)]
 /// Find symmetric (w,k)-minimizers on a DNA sequence.
 ///
@@ -67,7 +79,7 @@ impl TinyQueue {
 /// - `p[i].x = hash64(kmer) << 8 | kmer_span`
 /// - `p[i].y = rid << 32 | last_pos << 1 | strand`
 ///
-/// Results are appended to `p`.
+/// Results are appended to `p`. Invalid parameters leave `p` unchanged.
 ///
 /// # Parameters
 /// * `seq` - ASCII DNA sequence (A/C/G/T/N); non-ACGT breaks the k-mer chain
@@ -77,8 +89,36 @@ impl TinyQueue {
 /// * `is_hpc` - if true, collapse homopolymer runs before hashing
 /// * `p` - output vec; new minimizers are appended (existing entries preserved)
 pub fn mm_sketch(seq: &[u8], w: usize, k: usize, rid: u32, is_hpc: bool, p: &mut Vec<Mm128>) {
-    assert!(!seq.is_empty() && w > 0 && w < 256 && k > 0 && k <= 28);
+    let _ = try_mm_sketch(seq, w, k, rid, is_hpc, p);
+}
 
+/// Checked version of [`mm_sketch`]. An empty sequence appends no minimizers.
+/// Invalid parameters leave the output unchanged.
+pub fn try_mm_sketch(
+    seq: &[u8],
+    w: usize,
+    k: usize,
+    rid: u32,
+    is_hpc: bool,
+    p: &mut Vec<Mm128>,
+) -> Result<(), SketchError> {
+    if !(1..256).contains(&w) {
+        return Err(SketchError::Window(w));
+    }
+    if !(1..=28).contains(&k) {
+        return Err(SketchError::Kmer(k));
+    }
+    // HPC run lengths are also stored as i32 in the circular queue.
+    if seq.len() > i32::MAX as usize {
+        return Err(SketchError::Length);
+    }
+    if !seq.is_empty() {
+        sketch(seq, w, k, rid, is_hpc, p);
+    }
+    Ok(())
+}
+
+fn sketch(seq: &[u8], w: usize, k: usize, rid: u32, is_hpc: bool, p: &mut Vec<Mm128>) {
     let shift1 = 2 * (k - 1);
     let mask: u64 = (1u64 << (2 * k)) - 1;
     let mut kmer = [0u64; 2];
@@ -352,6 +392,22 @@ fn mm_sketch_plain(seq: &[u8], w: usize, k: usize, rid: u32, p: &mut Vec<Mm128>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_sketch_validates_parameters_before_appending() {
+        let mut output = vec![Mm128 { x: 4, y: 7 }];
+        assert_eq!(
+            try_mm_sketch(b"ACGT", 0, 3, 0, false, &mut output),
+            Err(SketchError::Window(0))
+        );
+        assert_eq!(
+            try_mm_sketch(b"ACGT", 1, 29, 0, true, &mut output),
+            Err(SketchError::Kmer(29))
+        );
+        assert_eq!(try_mm_sketch(b"", 1, 3, 0, false, &mut output), Ok(()));
+        assert_eq!(output.len(), 1);
+        assert_eq!((output[0].x, output[0].y), (4, 7));
+    }
 
     #[test]
     fn test_hash64() {

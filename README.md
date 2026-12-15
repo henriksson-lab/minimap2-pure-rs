@@ -5,10 +5,11 @@ A pure Rust reimplementation of [minimap2](https://github.com/lh3/minimap2) v2.3
 Anyone interested in a pure-Rust aligner should have a look at [rammap](https://www.biorxiv.org/content/10.64898/2026.05.26.726289v1) / [github](https://github.com/jwanglab/rammap). The ambition
 of rammap goes beyond this crate, which merely aims to be a faithful translation of minimap2.
 
+* **v0.6.0** adds fallible alignment, mapping, and formatting APIs, hardens split-index I/O, and keeps embedded CLI output local to the invocation. Strict FASTQ parsing is opt-in.
 * **2026-12-13 — v0.5.4** improves error handling, adds opt-in `.mmi` validation, and speeds up the conformance checker. CI now runs the Rust test suite, with fixture-dependent tests available separately.
 * 2026-08-01: CI added
-* 2026-06-01: Perf-guided RMQ chaining optimization. The translation now tracks version 2.31. Current local hg38/HiFi benchmark numbers are in the performance section; this build is faster than C minimap2 on that run.
-* 2026-05-15: This code is now ready to be tested on real data, but stay vigilant to possible bugs. About 10-20% faster than original code on a large genome, possibly faster on smaller genomes.
+* 2026-06-01: Updated the translation to minimap2 v2.31 and optimized RMQ chaining.
+* 2026-05-15: The implementation became ready for testing on real data.
 
 
 ## This is an LLM-mediated faithful (hopefully) translation, not the original code!
@@ -95,11 +96,13 @@ minimap2-pure-rs ref.mmi query.fq
 ```
 
 Build with `cargo build --release --features validateinput` to check sketch
-parameters, minimizer positions, and bucket references when loading `.mmi`
-files. These extra checks run during loading. The default build skips them.
+parameters, minimizer positions, bucket references, and packed base values
+when loading `.mmi` files. The feature also checks CIGARs against alignment
+spans during on-disk split merging. It is intended for inputs that warrant
+additional validation.
 
-When `--alt` is provided while dumping an index, Rust-written `.mmi` files
-persist ALT contig flags and restore them when loaded by this crate.
+Supply `--alt` when mapping to mark ALT contigs. The CLI writes standard
+minimap2 `.mmi` files, which lack the Rust ALT and JUMP metadata extensions.
 
 ## Options
 
@@ -171,6 +174,10 @@ in reference and query files, including when qualities are discarded. Library
 callers can use `BseqFile::set_strict_fastq(true)`, `IdxReader::set_strict_fastq(true)`
 or `MapFlags::STRICT_FASTQ` for pipeline queries.
 
+Single-query disk split mapping requires reference bases for `--ds` and
+`--write-junc`. Run these output modes without `--split-prefix` for a single
+query outside fragment mode.
+
 ## Output formats
 
 ### PAF (default)
@@ -228,6 +235,17 @@ mapopt_update(&mut mo, &mi);
 
 let result = map_query(&mi, &mo, "read1", b"ACGT...");
 ```
+
+Use `Aligner::try_map` for a fallible call or `Aligner::checked_mapper` to
+validate the index and options once for a batch of calls. Checked mapping is
+available in every build and reports a typed `map::MapError`. The ordinary
+mapping path assumes an index and options produced by the standard builders.
+The `try_ksw_*` entry points report invalid encoded input, and the checked
+PAF and SAM writers validate caller-supplied alignment records.
+
+For file mapping into a caller-owned writer, use `pipeline::map_file_paf_to`
+or `pipeline::map_file_sam_to`. These return read and write errors through
+`io::Result`.
 
 ## Architecture
 
@@ -327,44 +345,51 @@ SAM headers plus core fields.
 
 ## Performance
 
-### 2026-07-14 Public HG002 Matrix vs C minimap2
+### HG002 on hg38, December 2026
 
-Original benchmark baseline: vendored C minimap2 `v2.31` at commit
-`3c28777e7e2dcc90f825de1b9f17a89cca7d4452`.
+The comparison uses the Rust 0.6.0 release candidate and pristine C minimap2
+v2.31 (`2.31-r1302`) at commit `3c28777e7e2dcc90f825de1b9f17a89cca7d4452`.
+The Rust binary was built with Rust 1.98.1 using `cargo build --release` and
+the repository's native CPU settings. The C binary was built with GCC 11.4
+using upstream's default makefile settings.
 
-Data sources:
+Both binaries used the same index, built with C minimap2 from the UCSC hg38
+FASTA. The reads came from Zenodo record 19703025.
+[UCSC hg38 FASTA](https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.fa.gz),
+[HG002 benchmark reads](https://zenodo.org/records/19703025).
 
-- hg38 FASTA from UCSC `https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.fa.gz`.
-- HG002 benchmark inputs from Zenodo record 19703025, downloaded by
-  `scripts/prepare_zenodo_19703025_hg38_data.sh`.
-- Local `hg38.mmi` built once with C minimap2. Index build time is reported
-  separately and is not included in the mapping roll-up.
-
-Commands used for the public-data rerun:
+These commands prepare the shared index and compare the full mapping outputs.
 
 ```bash
-DATA_DIR=/data/henriksson/github/pres/pres_rustification/.tmp/minimap2_zenodo19703025 \
-  CASES=hifi,ont,wgs,hic RUN_COMPARE=0 \
+DATA_DIR=/path/to/benchmark-data
+DATA_DIR="$DATA_DIR" CASES=hifi,ont,wgs,hic RUN_COMPARE=0 \
   scripts/prepare_zenodo_19703025_hg38_data.sh
 
-minimap2/minimap2 \
-  -d /data/henriksson/github/pres/pres_rustification/.tmp/minimap2_zenodo19703025/hg38.mmi \
-  /data/henriksson/github/pres/pres_rustification/.tmp/minimap2_zenodo19703025/hg38.fa.gz
+minimap2/minimap2 -d "$DATA_DIR/hg38.mmi" "$DATA_DIR/hg38.fa.gz"
+DATA_DIR="$DATA_DIR" REF="$DATA_DIR/hg38.mmi" THREADS=30 SUBSET=0 \
+  scripts/run_zenodo_19703025_compare.sh
 ```
 
-Mapping benchmarks were run serially with `/usr/bin/time -v`, `-c`, and
-`-t 30`. Rust and C PAF outputs were byte-identical for every row.
+Measured on December 15, 2026 on a shared Linux x86-64 host with an
+Intel Xeon Gold 6138. The runs were serial, with the C/Rust order alternated
+between workloads. Hi-C was repeated in reverse order. Inputs were read
+into the filesystem cache before the series. Both binaries ran with
+`-t 30 -c`. GNU `time` measured the entire invocation, including index
+loading. CPU time is user plus system time. Exact PAF parity compares SHA-256
+hashes of the complete, unmodified output streams.
 
-| Case | Preset | Exact PAF parity | C wall | Rust wall | Original/Rust speedup | C peak RSS | Rust peak RSS | Rust/C RSS |
-|---|---|---|---:|---:|---:|---:|---:|---:|
-| HiFi 10k | `map-hifi` | yes | 55.63 s | 46.51 s | 1.196x | 17,430,108 KB | 15,787,840 KB | 0.906x |
-| ONT 10k | `lr:hq` | yes | 58.67 s | 48.12 s | 1.219x | 17,480,416 KB | 16,573,672 KB | 0.948x |
-| WGS 1M pairs | `sr` | yes | 58.70 s | 52.48 s | 1.119x | 8,662,260 KB | 8,784,792 KB | 1.014x |
-| Hi-C 1M pairs | `sr` | yes | 65.99 s | 62.37 s | 1.058x | 8,716,532 KB | 8,732,012 KB | 1.002x |
+| Case | Preset | Exact PAF parity | Wall C / Rust (s) | CPU C / Rust (s) | Peak RSS C / Rust (GiB) |
+|---|---|---|---:|---:|---:|
+| HiFi 10k | `map-hifi` | yes | 137.33 / 115.00 | 1457.10 / 1379.50 | 16.86 / 14.79 |
+| ONT 10k | `lr:hq` | yes | 175.15 / 122.08 | 1620.39 / 1431.13 | 16.62 / 15.76 |
+| WGS 1M pairs | `sr` | yes | 162.24 / 144.25 | 1699.42 / 1503.94 | 8.29 / 8.43 |
+| Hi-C 1M pairs (Rust first) | `sr` | yes | 89.84 / 167.41 | 1790.72 / 1846.60 | 8.30 / 8.33 |
+| Hi-C 1M pairs (C first) | `sr` | yes | 96.33 / 98.41 | 1889.93 / 1795.77 | 8.37 / 8.33 |
 
-Arithmetic mean mapping speedup is 1.15x original/Rust. Arithmetic mean
-Rust/C peak RSS ratio is 0.97x. The local hg38 index build took 85.75 s wall
-and 12,531,540 KB peak RSS with C minimap2.
+Host contention makes these wall times sensitive to run order. On the first
+Hi-C pair, C averaged about 20 CPU cores' worth of time and Rust about 11.
+With the order reversed, the wall gap shrank from 77.57 s to 2.08 s and the
+CPU-time difference changed sign.
 
 ## License
 

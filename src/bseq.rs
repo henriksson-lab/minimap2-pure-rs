@@ -1,4 +1,4 @@
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use std::io::{self, BufRead, Read};
 
 /// A single sequence record from FASTA/FASTQ.
@@ -248,13 +248,14 @@ fn trim_line_ending(s: &[u8]) -> &[u8] {
     s.strip_suffix(b"\r").unwrap_or(s)
 }
 
-fn open_maybe_gzip<R: Read + 'static>(raw: R) -> io::Result<Box<dyn Read>> {
-    let mut peek = [0u8; 2];
+pub(crate) fn open_maybe_gzip<R: Read + 'static>(raw: R) -> io::Result<Box<dyn Read>> {
+    let mut prefix = Vec::with_capacity(2);
     let mut raw = io::BufReader::with_capacity(1 << 20, raw);
-    let n = raw.read(&mut peek)?;
-    let chain = io::Cursor::new(peek[..n].to_vec()).chain(raw);
-    if n >= 2 && peek[0] == 0x1f && peek[1] == 0x8b {
-        Ok(Box::new(GzDecoder::new(chain)))
+    raw.by_ref().take(2).read_to_end(&mut prefix)?;
+    let gzipped = prefix == [0x1f, 0x8b];
+    let chain = io::Cursor::new(prefix).chain(raw);
+    if gzipped {
+        Ok(Box::new(MultiGzDecoder::new(chain)))
     } else {
         Ok(Box::new(chain))
     }
@@ -416,16 +417,26 @@ mod tests {
 
     #[test]
     fn test_gzip_stream_auto_detects_without_seek() {
-        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-        gz.write_all(b">seq1\nACGT\n").unwrap();
-        let compressed = gz.finish().unwrap();
+        struct ShortReads(io::Cursor<Vec<u8>>);
+        impl Read for ShortReads {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let len = buf.len().min(1);
+                self.0.read(&mut buf[..len])
+            }
+        }
+        let mut compressed = Vec::new();
+        for record in [b">seq1\nACGT\n", b">seq2\nTGCA\n"] {
+            let mut gz = GzEncoder::new(&mut compressed, Compression::default());
+            gz.write_all(record).unwrap();
+            gz.finish().unwrap();
+        }
 
-        let file = open_maybe_gzip(io::Cursor::new(compressed)).unwrap();
+        let file = open_maybe_gzip(ShortReads(io::Cursor::new(compressed))).unwrap();
         let mut reader = io::BufReader::new(file);
         let mut text = String::new();
         reader.read_to_string(&mut text).unwrap();
 
-        assert_eq!(text, ">seq1\nACGT\n");
+        assert_eq!(text, ">seq1\nACGT\n>seq2\nTGCA\n");
     }
 
     #[test]

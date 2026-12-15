@@ -10,10 +10,9 @@ use crate::sketch::{mm_sketch, valid_sketch_parameters};
 use crate::sort::ksmall_u32;
 use crate::types::{IdxSeq, Mm128};
 use bucket::IdxBucket;
-use flate2::read::GzDecoder;
 use hashbrown::HashMap;
 use rayon::prelude::*;
-use std::io::{BufRead, BufReader, Cursor, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::sync::{mpsc, LazyLock};
 use std::thread;
 
@@ -45,19 +44,18 @@ impl MmIdx {
     /// * `flag` - index flags (HPC, NO_SEQ, NO_NAME, ...)
     ///
     /// # Panics
-    /// Panics on invalid dimensions or if the bucket reservation fails.
+    /// Panics if the bucket count cannot be represented or allocated.
     /// Use [`Self::try_new`] with caller-supplied parameters.
     pub fn new(w: i32, k: i32, bucket_bits: i32, flag: IdxFlags) -> Self {
         let bits = bucket_bits.min(k.saturating_mul(2));
-        Self::try_new(w.max(1), k, bits, flag)
+        Self::try_empty_with_buckets(w.max(1), k, bits, flag)
             .expect("failed to create index (use MmIdx::try_new to handle errors)")
     }
 
     /// Create an empty index. Accepts `w` in 1..=255, `k` in 1..=28 and
-    /// 0..=30 bucket bits, capped at `2*k`. Reservation errors are returned.
-    /// Unlike [`Self::new`], rejects a nonpositive window instead of clamping it.
+    /// 0..=30 bucket bits, capped at `2*k`. Invalid dimensions and
+    /// reservation errors are returned.
     pub fn try_new(w: i32, k: i32, bucket_bits: i32, flag: IdxFlags) -> std::io::Result<Self> {
-        // Reject unrepresentable signed bucket counts before any allocation.
         if !(0..=30).contains(&bucket_bits) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -67,7 +65,7 @@ impl MmIdx {
         Self::try_for_build(w, k, bucket_bits, flag)
     }
 
-    fn empty(w: i32, k: i32, bucket_bits: i32, flag: IdxFlags) -> Self {
+    pub(crate) fn empty(w: i32, k: i32, bucket_bits: i32, flag: IdxFlags) -> Self {
         Self {
             w,
             k,
@@ -91,7 +89,10 @@ impl MmIdx {
                 "minimizer window must be in 1..=255 and k-mer size in 1..=28",
             ));
         }
-        let b = bucket_bits.min(2 * k);
+        Self::try_empty_with_buckets(w, k, bucket_bits.min(2 * k), flag)
+    }
+
+    fn try_empty_with_buckets(w: i32, k: i32, b: i32, flag: IdxFlags) -> std::io::Result<Self> {
         let count = u32::try_from(b)
             .ok()
             .and_then(|b| 1usize.checked_shl(b))
@@ -148,8 +149,8 @@ impl MmIdx {
     ///
     /// # Parameters
     /// * `rid` - 0-based reference sequence id
-    /// * `st` - start offset on forward strand (0-based, inclusive)
-    /// * `en` - end offset on forward strand (exclusive)
+    /// * `st` - start offset on the reverse-complement strand (0-based, inclusive)
+    /// * `en` - end offset on the reverse-complement strand (exclusive; clamped to sequence length)
     /// * `buf` - output buffer for 2-bit revcomp bases (length >= en-st)
     pub fn getseq_rev(&self, rid: u32, st: u32, en: u32, buf: &mut [u8]) -> i32 {
         if rid as usize >= self.seqs.len() || st >= self.seqs[rid as usize].len {
@@ -192,11 +193,12 @@ impl MmIdx {
         if rev {
             for (dst, i) in buf[..n].iter_mut().zip((start..=last).rev()) {
                 let c = packed::seq4_get(&self.packed_seq, i);
-                *dst = if c < 4 { 3 - c } else { c };
+                *dst = if c < 4 { 3 - c } else { 4 };
             }
         } else {
             for (dst, i) in buf[..n].iter_mut().zip(start..=last) {
-                *dst = packed::seq4_get(&self.packed_seq, i);
+                // Alignment matrices index the five nt4 symbols.
+                *dst = packed::seq4_get(&self.packed_seq, i).min(4);
             }
         }
         len
@@ -207,8 +209,8 @@ impl MmIdx {
     /// # Parameters
     /// * `is_rev` - if true return reverse-complemented bases, else forward strand
     /// * `rid` - 0-based reference sequence id
-    /// * `st` - forward-strand start offset (0-based, inclusive)
-    /// * `en` - forward-strand end offset (exclusive)
+    /// * `st` - start offset on the selected strand (0-based, inclusive)
+    /// * `en` - end offset on the selected strand (exclusive; clamped to sequence length)
     /// * `buf` - output buffer for 2-bit bases (length >= en-st)
     pub fn getseq2(&self, is_rev: bool, rid: u32, st: u32, en: u32, buf: &mut [u8]) -> i32 {
         if is_rev {
@@ -715,18 +717,9 @@ impl MmIdx {
         let input: Box<dyn Read> = if path == "-" {
             Box::new(std::io::stdin())
         } else {
-            let file = std::fs::File::open(path)?;
-            let mut reader = BufReader::new(file);
-            let mut peek = [0u8; 2];
-            let n = reader.read(&mut peek)?;
-            let chain = Cursor::new(peek[..n].to_vec()).chain(reader);
-            if n >= 2 && peek[0] == 0x1f && peek[1] == 0x8b {
-                Box::new(GzDecoder::new(chain))
-            } else {
-                Box::new(chain)
-            }
+            Box::new(std::fs::File::open(path)?)
         };
-        let reader = BufReader::new(input);
+        let reader = BufReader::new(crate::bseq::open_maybe_gzip(input)?);
         self.index_names();
         let mut n_alt = 0usize;
         for line in reader.lines() {

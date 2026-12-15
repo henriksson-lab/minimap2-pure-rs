@@ -243,7 +243,7 @@ fn bucket_positions(positions: &[u64], offset: usize, count: usize) -> io::Resul
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid bucket position range"))
 }
 
-/// Load an index from a binary .mmi file. Matches mm_idx_load().
+/// Load an index from a binary .mmi file. Returns `Ok(None)` at end of input.
 ///
 /// # Parameters
 /// * `r` - source reader positioned at start of an .mmi stream
@@ -282,7 +282,10 @@ fn idx_load_core<R: Read>(r: &mut R) -> io::Result<Option<MmIdx>> {
     }
     r.read_exact(&mut magic[1..])?;
     if &magic != MM_IDX_MAGIC {
-        return Ok(None);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid MMI index part marker",
+        ));
     }
     // Header
     let (w, k, b, n_seq, flag) = (
@@ -401,6 +404,16 @@ fn idx_load_core<R: Read>(r: &mut R) -> io::Result<Option<MmIdx>> {
             io::Error::new(io::ErrorKind::InvalidData, "packed reference is too large")
         })?;
         mi.packed_seq = read_u32_array(r, n_words)?;
+        #[cfg(feature = "validateinput")]
+        if !usize::try_from(sum_len)
+            .ok()
+            .is_some_and(|len| crate::seq::packed::valid_nt4(&mi.packed_seq, len))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid packed reference symbol",
+            ));
+        }
     }
 
     Ok(Some(mi))
@@ -452,19 +465,25 @@ fn invalid_position() -> io::Error {
 
 fn read_optional_extensions<R: BufRead>(r: &mut R, mi: &mut MmIdx) -> io::Result<()> {
     loop {
-        let buf = r.fill_buf()?;
-        if buf.len() < 4 {
-            return Ok(());
+        // A part starts with 'M'. Leave its bytes in the reader, even if
+        // fill_buf exposes fewer than four bytes at a buffer boundary.
+        let expected = match r.fill_buf()?.first() {
+            Some(b'A') => MM2RS_ALT_MAGIC,
+            Some(b'J') => MM2RS_JUMP_MAGIC,
+            _ => return Ok(()),
+        };
+        let mut magic = [0; 4];
+        r.read_exact(&mut magic)?;
+        if &magic != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid index extension marker",
+            ));
         }
-        let magic = [buf[0], buf[1], buf[2], buf[3]];
         if &magic == MM2RS_ALT_MAGIC {
-            r.consume(4);
             read_alt_extension(r, mi)?;
-        } else if &magic == MM2RS_JUMP_MAGIC {
-            r.consume(4);
-            read_jump_extension(r, mi)?;
         } else {
-            return Ok(());
+            read_jump_extension(r, mi)?;
         }
     }
 }
@@ -556,6 +575,8 @@ mod tests {
         let error = idx_load(&mut &MM_IDX_MAGIC[..2]).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         assert!(idx_load(&mut &[][..]).unwrap().is_none());
+        let error = idx_load(&mut &b"BAD\0"[..]).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -574,6 +595,31 @@ mod tests {
             } else {
                 assert!(result.unwrap().is_some());
             }
+        }
+    }
+
+    #[test]
+    fn packed_base_validation_ignores_padding_and_is_optional() {
+        let mut bytes = MM_IDX_MAGIC.to_vec();
+        for field in [1u32, 1, 0, 1, 0] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        bytes.push(0); // No sequence name.
+        for field in [1u32, 0, 0] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        let packed = bytes.len();
+        bytes.extend_from_slice(&0xffff_fff4u32.to_le_bytes());
+        assert!(idx_load(&mut bytes.as_slice()).unwrap().is_some());
+
+        bytes[packed] = 0xf7;
+        let result = idx_load(&mut bytes.as_slice());
+        if cfg!(feature = "validateinput") {
+            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
+        } else {
+            let mut base = [0];
+            assert_eq!(result.unwrap().unwrap().getseq(0, 0, 1, &mut base), 1);
+            assert_eq!(base, [4]);
         }
     }
 
@@ -704,6 +750,33 @@ mod tests {
         assert_eq!(mi2.n_alt, 1);
         assert!(!mi2.seqs[0].is_alt);
         assert!(mi2.seqs[1].is_alt);
+    }
+
+    #[test]
+    fn extension_markers_can_span_buffer_boundaries() {
+        let mut first = MmIdx::new(1, 1, 0, IdxFlags::NO_SEQ);
+        first.seqs.push(IdxSeq {
+            name: "alt".into(),
+            offset: 0,
+            len: 1,
+            is_alt: true,
+        });
+        first.n_alt = 1;
+        first.jump_db = Some(JumpDb {
+            jumps: vec![vec![]],
+        });
+        let second = MmIdx::new(2, 1, 0, IdxFlags::NO_SEQ);
+        let mut bytes = Vec::new();
+        idx_dump_with_extensions(&mut bytes, &first).unwrap();
+        idx_dump(&mut bytes, &second).unwrap();
+
+        let mut reader = std::io::BufReader::with_capacity(1, bytes.as_slice());
+        let first = idx_load_with_extensions(&mut reader).unwrap().unwrap();
+        assert!(first.seqs[0].is_alt);
+        assert!(first.jump_db.is_some());
+        let second = idx_load_with_extensions(&mut reader).unwrap().unwrap();
+        assert_eq!(second.w, 2);
+        assert!(idx_load_with_extensions(&mut reader).unwrap().is_none());
     }
 
     #[test]

@@ -42,9 +42,11 @@
 
 // Diagnostics are best effort. A closed stderr must not abort a library caller.
 macro_rules! diagnostic {
-    ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    ($format:literal $($arg:tt)*) => {{
+        if $crate::cli::diagnostic_enabled($format) {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), $format $($arg)*);
+        }
     }};
 }
 
