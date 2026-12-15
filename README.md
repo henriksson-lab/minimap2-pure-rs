@@ -115,6 +115,8 @@ Options:
   -k <KMER>                 k-mer size [default: from preset]
   -w <WINDOW>               Minimizer window size [default: from preset]
   -t, --threads <THREADS>   Number of threads [default: 3]
+      --strict-fastq        Reject missing or mismatched FASTQ qualities
+  -o <FILE>                 Write output to FILE (- for stdout)
   -a, --sam                 Output SAM
   -c                        Output CIGAR in PAF
       --cs                  Output cs tag
@@ -162,6 +164,12 @@ Options:
   -h, --help                Print help
   -V, --version             Print version
 ```
+
+By default a FASTQ quality length mismatch warns and ends that input, as in
+C minimap2. `--strict-fastq` makes missing or mismatched qualities an error
+in reference and query files, including when qualities are discarded. Library
+callers can use `BseqFile::set_strict_fastq(true)`, `IdxReader::set_strict_fastq(true)`
+or `MapFlags::STRICT_FASTQ` for pipeline queries.
 
 ## Output formats
 

@@ -4,6 +4,7 @@ use crate::options::{self, IdxOpt, MapOpt};
 use crate::pipeline;
 use crate::types::MM_VERSION;
 use clap::Parser;
+use std::io::{self, Write};
 
 #[derive(Parser)]
 #[command(
@@ -61,6 +62,10 @@ struct Cli {
     /// Output ds tag
     #[arg(long = "ds")]
     ds: bool,
+
+    /// Reject missing or mismatched FASTQ qualities on input
+    #[arg(long)]
+    strict_fastq: bool,
 
     /// Output to FILE instead of stdout
     #[arg(short = 'o', value_name = "FILE")]
@@ -439,15 +444,15 @@ fn check_cpu_features() -> bool {
             missing.push("FMA");
         }
         if !missing.is_empty() {
-            eprintln!(
+            diagnostic!(
                 "ERROR: This binary was compiled for a CPU with {} support,",
                 missing.join(", ")
             );
-            eprintln!("but this CPU does not support: {}", missing.join(", "));
-            eprintln!();
-            eprintln!("Rebuild without -C target-cpu=native for a portable binary:");
-            eprintln!("  Remove .cargo/config.toml or set rustflags = []");
-            eprintln!("  Then: cargo build --release");
+            diagnostic!("but this CPU does not support: {}", missing.join(", "));
+            diagnostic!();
+            diagnostic!("Rebuild without -C target-cpu=native for a portable binary:");
+            diagnostic!("  Remove .cargo/config.toml or set rustflags = []");
+            diagnostic!("  Then: cargo build --release");
             return false;
         }
     }
@@ -456,7 +461,8 @@ fn check_cpu_features() -> bool {
 
 /// Run the command-line interface using the provided argv-style iterator and
 /// return an exit code (0 for success, help or version, 1 for runtime
-/// errors, 2 for invalid arguments).
+/// errors, 2 for invalid arguments). Output files belong to this invocation
+/// only. Diagnostic writes to stderr are best effort.
 ///
 /// # Parameters
 /// * `args_in` - the program arguments (including `argv[0]`), each convertible to `OsString`
@@ -478,7 +484,9 @@ where
     let cli = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(err) => {
-            let _ = err.print();
+            if err.print().is_err() && !err.use_stderr() {
+                return 1;
+            }
             return err.exit_code();
         }
     };
@@ -489,64 +497,54 @@ where
 
     // Apply preset first
     if let Err(e) = options::set_opt(cli.preset.as_deref(), &mut io, &mut mo) {
-        eprintln!("[ERROR] unknown preset: {}", e);
+        diagnostic!("[ERROR] unknown preset: {}", e);
         return 1;
     }
 
     let old_best_n = mo.best_n;
     let order_state = OrderSensitiveState::from_map_opt(&mo);
     if let Err(e) = apply_cli_options(&cli, &mut io, &mut mo, &args, order_state) {
-        eprintln!("[ERROR] {}", e);
+        diagnostic!("[ERROR] {}", e);
         return 1;
     }
 
     // Validate options
     if let Err(e) = options::check_opt(&io, &mo) {
-        eprintln!("[ERROR] {}", e);
+        diagnostic!("[ERROR] {}", e);
         return 1;
     }
     apply_post_check_options(old_best_n, &mut mo);
     if let Err(e) = validate_query_files(&cli, &mo) {
-        eprintln!("[ERROR] {}", e);
+        diagnostic!("[ERROR] {}", e);
         return 1;
     }
 
     if let Some(ref rg) = cli.rg {
         if let Err(e) = crate::format::sam::validate_rg_line(rg) {
-            eprintln!("[ERROR] {}", e);
+            diagnostic!("[ERROR] {}", e);
             return 1;
         }
     }
 
     // Upstream opens -o while parsing options, before index construction or -d.
-    #[cfg(unix)]
-    if let Some(ref path) = cli.output {
-        if !should_redirect_output(path) {
-            // Upstream treats "-o -" as the default stdout destination.
-        } else {
-            use std::os::unix::io::AsRawFd;
-            let file = match std::fs::File::create(path) {
-                Ok(file) => file,
+    // Keep the destination local to this invocation, including in embedded use.
+    let destination: Box<dyn Write> =
+        match cli.output.as_deref().filter(|p| should_redirect_output(p)) {
+            Some(path) => match std::fs::File::create(path) {
+                Ok(file) => Box::new(file),
                 Err(e) => {
-                    eprintln!("[ERROR] failed to create output file {}: {}", path, e);
+                    diagnostic!("[ERROR] failed to create output file {}: {}", path, e);
                     return 1;
                 }
-            };
-            if unsafe { libc_dup2(file.as_raw_fd(), 1) } < 0 {
-                eprintln!(
-                    "[ERROR] failed to redirect output to {}: {}",
-                    path,
-                    std::io::Error::last_os_error()
-                );
-                return 1;
-            }
-        }
-    }
+            },
+            None => Box::new(io::stdout()),
+        };
+    let out = &mut io::BufWriter::with_capacity(1 << 20, destination);
 
     // Build or load index
     let is_idx = index::io::is_idx_file(&cli.target).unwrap_or(false);
     if no_query_requires_dump_or_index(&cli, is_idx) {
-        eprintln!("[ERROR] missing query file; use -d to build an index");
+        diagnostic!("[ERROR] missing query file; use -d to build an index");
         return 1;
     }
 
@@ -555,48 +553,61 @@ where
     }
 
     if use_disk_split_prefix_for_single_query(&cli, &mo) {
-        return run_single_file_split_prefix_streaming(&cli, &io, &mo, is_idx, &args);
+        return run_single_file_split_prefix_streaming(&cli, &io, &mo, is_idx, &args, out);
     }
     if can_stream_plain_mapping(&cli) {
-        return run_plain_multi_part_mapping(&cli, &io, &mo, is_idx, &args);
+        return run_plain_multi_part_mapping(&cli, &io, &mo, is_idx, &args, out);
     }
 
     let mut split_parts: Option<Vec<MmIdx>> = None;
     let mut mi = if is_idx {
-        eprintln!("[M::main] loading index from {}", cli.target);
+        diagnostic!("[M::main] loading index from {}", cli.target);
         match std::fs::File::open(&cli.target).and_then(|mut f| index::io::idx_load(&mut f)) {
             Ok(Some(mi)) => mi,
             Ok(None) => {
-                eprintln!("[ERROR] failed to load index");
+                diagnostic!("[ERROR] failed to load index");
                 return 1;
             }
             Err(e) => {
-                eprintln!("[ERROR] failed to load index {}: {}", cli.target, e);
+                diagnostic!("[ERROR] failed to load index {}: {}", cli.target, e);
                 return 1;
             }
         }
     } else {
-        eprintln!(
+        diagnostic!(
             "[M::main] building index for {} (k={}, w={})",
-            cli.target, io.k, io.w
+            cli.target,
+            io.k,
+            io.w
         );
         if let Some(ref prefix) = cli.split_prefix {
-            if let Ok(parts) = MmIdx::build_parts_from_file(
-                &cli.target,
-                io.w as i32,
-                io.k as i32,
-                io.bucket_bits,
-                io.flag,
-                io.batch_size,
-            ) {
-                for (part_idx, part) in parts.iter().enumerate() {
-                    if let Err(e) = index::split::create_split_tmp(prefix, part_idx, part) {
-                        eprintln!("[WARNING] failed to write split temp header: {}", e);
-                        break;
+            let parts = crate::bseq::BseqFile::open(&cli.target).and_then(|mut fp| {
+                fp.set_strict_fastq(cli.strict_fastq);
+                MmIdx::build_parts_from_bseq(
+                    fp,
+                    io.w as i32,
+                    io.k as i32,
+                    io.bucket_bits,
+                    io.flag,
+                    io.batch_size,
+                )
+            });
+            match parts {
+                Ok(parts) => {
+                    for (part_idx, part) in parts.iter().enumerate() {
+                        if let Err(e) = index::split::create_split_tmp(prefix, part_idx, part) {
+                            diagnostic!("[WARNING] failed to write split temp header: {}", e);
+                            break;
+                        }
                     }
+                    let _ = index::split::remove_split_tmps(prefix, parts.len());
+                    split_parts = Some(parts);
                 }
-                let _ = index::split::remove_split_tmps(prefix, parts.len());
-                split_parts = Some(parts);
+                Err(e) if cli.strict_fastq => {
+                    diagnostic!("[ERROR] failed to read {}: {}", cli.target, e);
+                    return 1;
+                }
+                Err(_) => {} // Retain the unsplit fallback in compatibility mode.
             }
         }
         let build_batch_size = if cli.split_prefix.is_some() {
@@ -604,28 +615,20 @@ where
         } else {
             io.batch_size
         };
-        match MmIdx::build_from_file(
-            &cli.target,
-            io.w as i32,
-            io.k as i32,
-            io.bucket_bits,
-            io.flag,
-            io.mini_batch_size,
-            build_batch_size,
-        ) {
+        match open_index(&cli, &io, false, build_batch_size).and_then(|mut rdr| rdr.read_next()) {
             Ok(Some(mi)) => mi,
             Ok(None) => {
-                eprintln!("[ERROR] failed to build index (empty file?)");
+                diagnostic!("[ERROR] failed to build index (empty file?)");
                 return 1;
             }
             Err(e) => {
-                eprintln!("[ERROR] failed to open {}: {}", cli.target, e);
+                diagnostic!("[ERROR] failed to open {}: {}", cli.target, e);
                 return 1;
             }
         }
     };
     if mi.flag.contains(crate::flags::IdxFlags::NO_SEQ) && output_needs_ref_seq(&mo) {
-        eprintln!("[ERROR] the loaded index has no target sequence; CIGAR, SAM, cs or MD output is unavailable");
+        diagnostic!("[ERROR] the loaded index has no target sequence; CIGAR, SAM, cs or MD output is unavailable");
         return 1;
     }
 
@@ -633,52 +636,24 @@ where
 
     // Dump the upstream-compatible index before transient ALT/jump annotations are loaded.
     if let Some(ref out_path) = cli.dump_index {
-        eprintln!("[M::main] writing index to {}", out_path);
+        diagnostic!("[M::main] writing index to {}", out_path);
         let mut f = match std::fs::File::create(out_path) {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("[ERROR] failed to create index file {}: {}", out_path, e);
+                diagnostic!("[ERROR] failed to create index file {}: {}", out_path, e);
                 return 1;
             }
         };
         if let Err(e) = index::io::idx_dump(&mut f, &mi) {
-            eprintln!("[ERROR] failed to write index {}: {}", out_path, e);
+            diagnostic!("[ERROR] failed to write index {}: {}", out_path, e);
             return 1;
         }
     }
 
-    // Load junction annotations if provided
-    if let Some(ref junc_path) = cli.junc_bed {
-        match crate::junc::read_junc_bed(&mut mi, junc_path) {
-            Ok(n) => eprintln!("[M::main] loaded {} junctions from {}", n, junc_path),
-            Err(e) => eprintln!("[WARNING] failed to read junctions: {}", e),
-        }
-    }
-    if let Some(ref jump_path) = cli.jump_bed {
-        match crate::junc::read_jump_bed(&mut mi, jump_path, crate::junc::JUNC_ANNO, -1) {
-            Ok(n) => eprintln!("[M::main] loaded {} jump edges from {}", n, jump_path),
-            Err(e) => eprintln!("[WARNING] failed to read jump BED: {}", e),
-        }
-    }
-    if let Some(ref pass1_path) = cli.pass1_bed {
-        match crate::junc::read_jump_bed(&mut mi, pass1_path, crate::junc::JUNC_MISC, 5) {
-            Ok(n) => eprintln!(
-                "[M::main] loaded {} pass-1 jump edges from {}",
-                n, pass1_path
-            ),
-            Err(e) => eprintln!("[WARNING] failed to read pass-1 jump BED: {}", e),
-        }
-    }
-
-    if let Some(ref alt_path) = cli.alt {
-        match mi.read_alt_file(alt_path) {
-            Ok(n) => eprintln!("[M::main] found {} ALT contigs", n),
-            Err(e) => eprintln!("[WARNING] failed to read ALT contigs: {}", e),
-        }
-    }
+    apply_runtime_index_annotations(&mut mi, &cli);
 
     if cli.split_prefix.is_some() {
-        eprintln!(
+        diagnostic!(
             "[WARNING] --split-prefix uses Rust split-index merging for single-end, grouped fragment, and two-file paired-end mapping"
         );
     }
@@ -691,7 +666,7 @@ where
 
     // Update mapping options based on index
     options::mapopt_update(&mut mo, &mi);
-    eprintln!(
+    diagnostic!(
         "[M::mapopt_update::{:.3}] mid_occ = {}",
         t_start.elapsed().as_secs_f64(),
         mo.mid_occ
@@ -700,13 +675,13 @@ where
 
     match query_dispatch(cli.query.len(), &mo) {
         QueryDispatch::MultiFileFragment => {
-            eprintln!(
+            diagnostic!(
                 "[M::main] mapping fragment files: {}",
                 cli.query.join(" + ")
             );
             let result = if mo.flag.contains(MapFlags::OUT_SAM) {
                 if let Some(parts) = split_parts_ref {
-                    pipeline::map_files_frag_sam_split(
+                    pipeline::map_files_frag_sam_split_to(
                         &mi,
                         parts,
                         &mo,
@@ -714,33 +689,35 @@ where
                         cli.threads,
                         cli.rg.as_deref(),
                         &args,
+                        out,
                     )
                 } else {
-                    pipeline::map_files_frag_sam(
+                    pipeline::map_files_frag_sam_to(
                         &mi,
                         &mo,
                         &cli.query,
                         cli.threads,
                         cli.rg.as_deref(),
-                        &args,
+                        Some(&args),
+                        out,
                     )
                 }
             } else if let Some(parts) = split_parts_ref {
-                pipeline::map_files_frag_paf_split(&mi, parts, &mo, &cli.query, cli.threads)
+                pipeline::map_files_frag_paf_split_to(&mi, parts, &mo, &cli.query, cli.threads, out)
             } else {
-                pipeline::map_files_frag_paf(&mi, &mo, &cli.query, cli.threads)
+                pipeline::map_files_frag_paf_to(&mi, &mo, &cli.query, cli.threads, out)
             };
             if let Err(e) = result {
-                eprintln!("[ERROR] fragment mapping failed: {}", e);
+                diagnostic!("[ERROR] fragment mapping failed: {}", e);
                 return 1;
             }
         }
         QueryDispatch::FragmentGrouped => {
             for qpath in &cli.query {
-                eprintln!("[M::main] mapping {}", qpath);
+                diagnostic!("[M::main] mapping {}", qpath);
                 let result = if mo.flag.contains(MapFlags::OUT_SAM) {
                     if let Some(parts) = split_parts_ref {
-                        pipeline::map_file_frag_sam_split(
+                        pipeline::map_file_frag_sam_split_to(
                             &mi,
                             parts,
                             &mo,
@@ -748,34 +725,36 @@ where
                             cli.threads,
                             cli.rg.as_deref(),
                             &args,
+                            out,
                         )
                     } else {
-                        pipeline::map_file_frag_sam(
+                        pipeline::map_file_frag_sam_to(
                             &mi,
                             &mo,
                             qpath,
                             cli.threads,
                             cli.rg.as_deref(),
-                            &args,
+                            Some(&args),
+                            out,
                         )
                     }
                 } else if let Some(parts) = split_parts_ref {
-                    pipeline::map_file_frag_paf_split(&mi, parts, &mo, qpath, cli.threads)
+                    pipeline::map_file_frag_paf_split_to(&mi, parts, &mo, qpath, cli.threads, out)
                 } else {
-                    pipeline::map_file_frag_paf(&mi, &mo, qpath, cli.threads)
+                    pipeline::map_file_frag_paf_to(&mi, &mo, qpath, cli.threads, out)
                 };
                 if let Err(e) = result {
-                    eprintln!("[ERROR] fragment mapping failed: {}", e);
+                    diagnostic!("[ERROR] fragment mapping failed: {}", e);
                     return 1;
                 }
             }
         }
         QueryDispatch::IndependentSingle => {
             for qpath in &cli.query {
-                eprintln!("[M::main] mapping {}", qpath);
+                diagnostic!("[M::main] mapping {}", qpath);
                 let result = if mo.flag.contains(MapFlags::OUT_SAM) {
                     if let Some(parts) = split_parts_ref {
-                        pipeline::map_file_sam_split(
+                        pipeline::map_file_sam_split_to(
                             &mi,
                             parts,
                             &mo,
@@ -783,39 +762,41 @@ where
                             cli.threads,
                             cli.rg.as_deref(),
                             &args,
+                            out,
                         )
                     } else {
-                        pipeline::map_file_sam(
+                        pipeline::map_file_sam_to(
                             &mi,
                             &mo,
                             qpath,
                             cli.threads,
                             cli.rg.as_deref(),
-                            &args,
+                            Some(&args),
+                            out,
                         )
                     }
                 } else {
                     if let Some(parts) = split_parts_ref {
-                        pipeline::map_file_paf_split(&mi, parts, &mo, qpath, cli.threads)
+                        pipeline::map_file_paf_split_to(&mi, parts, &mo, qpath, cli.threads, out)
                     } else {
-                        pipeline::map_file_paf(&mi, &mo, qpath, cli.threads)
+                        pipeline::map_file_paf_to(&mi, &mo, qpath, cli.threads, out)
                     }
                 };
                 if let Err(e) = result {
-                    eprintln!("[ERROR] mapping failed: {}", e);
+                    diagnostic!("[ERROR] mapping failed: {}", e);
                     return 1;
                 }
             }
         }
     }
-    eprintln!(
+    diagnostic!(
         "[M::worker_pipeline::{:.3}] mapping done",
         t_start.elapsed().as_secs_f64()
     );
     let elapsed = t_start.elapsed();
-    eprintln!("[M::main] Version: {}, pairwise mapping", MM_VERSION);
-    eprintln!("[M::main] CMD: {}", args.join(" "));
-    eprintln!(
+    diagnostic!("[M::main] Version: {}, pairwise mapping", MM_VERSION);
+    diagnostic!("[M::main] CMD: {}", args.join(" "));
+    diagnostic!(
         "[M::main] Real time: {:.3} sec; Peak RSS: {:.3} GB",
         elapsed.as_secs_f64(),
         peak_rss_gb()
@@ -824,26 +805,13 @@ where
     0
 }
 
-#[cfg(unix)]
-unsafe fn libc_dup2(oldfd: i32, newfd: i32) -> i32 {
-    extern "C" {
-        fn dup2(oldfd: i32, newfd: i32) -> i32;
-    }
-    dup2(oldfd, newfd)
-}
-
-fn dump_all_index_parts(cli: &Cli, io: &IdxOpt) -> i32 {
-    let is_idx = match index::io::is_idx_file(&cli.target) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("[ERROR] failed to open {}: {}", cli.target, e);
-            return 1;
-        }
-    };
-    let Some(ref out_path) = cli.dump_index else {
-        return 0;
-    };
-    let mut rdr = match index::reader::IdxReader::open(
+fn open_index(
+    cli: &Cli,
+    io: &IdxOpt,
+    is_idx: bool,
+    batch_size: u64,
+) -> io::Result<index::reader::IdxReader> {
+    let mut reader = index::reader::IdxReader::open(
         &cli.target,
         is_idx,
         io.w as i32,
@@ -851,18 +819,34 @@ fn dump_all_index_parts(cli: &Cli, io: &IdxOpt) -> i32 {
         io.bucket_bits,
         io.flag,
         io.mini_batch_size,
-        io.batch_size,
-    ) {
+        batch_size,
+    )?;
+    reader.set_strict_fastq(cli.strict_fastq);
+    Ok(reader)
+}
+
+fn dump_all_index_parts(cli: &Cli, io: &IdxOpt) -> i32 {
+    let is_idx = match index::io::is_idx_file(&cli.target) {
+        Ok(v) => v,
+        Err(e) => {
+            diagnostic!("[ERROR] failed to open {}: {}", cli.target, e);
+            return 1;
+        }
+    };
+    let Some(ref out_path) = cli.dump_index else {
+        return 0;
+    };
+    let mut rdr = match open_index(cli, io, is_idx, io.batch_size) {
         Ok(rdr) => rdr,
         Err(e) => {
-            eprintln!("[ERROR] failed to open {}: {}", cli.target, e);
+            diagnostic!("[ERROR] failed to open {}: {}", cli.target, e);
             return 1;
         }
     };
     let mut out = match std::fs::File::create(out_path) {
         Ok(out) => out,
         Err(e) => {
-            eprintln!("[ERROR] failed to create index file {}: {}", out_path, e);
+            diagnostic!("[ERROR] failed to create index file {}: {}", out_path, e);
             return 1;
         }
     };
@@ -872,18 +856,18 @@ fn dump_all_index_parts(cli: &Cli, io: &IdxOpt) -> i32 {
             Ok(Some(mi)) => mi,
             Ok(None) => break,
             Err(e) => {
-                eprintln!("[ERROR] failed to read index part: {}", e);
+                diagnostic!("[ERROR] failed to read index part: {}", e);
                 return 1;
             }
         };
         if let Err(e) = index::io::idx_dump(&mut out, &mi) {
-            eprintln!("[ERROR] failed to write index {}: {}", out_path, e);
+            diagnostic!("[ERROR] failed to write index {}: {}", out_path, e);
             return 1;
         }
         n_parts += 1;
     }
     if n_parts == 0 {
-        eprintln!("[ERROR] failed to build index (empty file?)");
+        diagnostic!("[ERROR] failed to build index (empty file?)");
         return 1;
     }
     0
@@ -922,23 +906,15 @@ fn run_single_file_split_prefix_streaming(
     mo: &MapOpt,
     is_idx: bool,
     args: &[String],
+    out: &mut dyn Write,
 ) -> i32 {
     let Some(prefix) = cli.split_prefix.as_deref() else {
         return 1;
     };
-    let mut rdr = match index::reader::IdxReader::open(
-        &cli.target,
-        is_idx,
-        io.w as i32,
-        io.k as i32,
-        io.bucket_bits,
-        io.flag,
-        io.mini_batch_size,
-        io.batch_size,
-    ) {
+    let mut rdr = match open_index(cli, io, is_idx, io.batch_size) {
         Ok(rdr) => rdr,
         Err(e) => {
-            eprintln!("[ERROR] failed to open {}: {}", cli.target, e);
+            diagnostic!("[ERROR] failed to open {}: {}", cli.target, e);
             return 1;
         }
     };
@@ -946,7 +922,7 @@ fn run_single_file_split_prefix_streaming(
     let mut merged = MmIdx::new(io.w as i32, io.k as i32, io.bucket_bits as i32, io.flag);
     if let Some(ref out_path) = cli.dump_index {
         if let Err(e) = std::fs::File::create(out_path) {
-            eprintln!("[ERROR] failed to create index file {}: {}", out_path, e);
+            diagnostic!("[ERROR] failed to create index file {}: {}", out_path, e);
             return 1;
         }
     }
@@ -956,13 +932,13 @@ fn run_single_file_split_prefix_streaming(
             Ok(Some(mi)) => mi,
             Ok(None) => break,
             Err(e) => {
-                eprintln!("[ERROR] failed to read index part: {}", e);
+                diagnostic!("[ERROR] failed to read index part: {}", e);
                 let _ = index::split::remove_split_tmps(prefix, n_parts);
                 return 1;
             }
         };
         if mi.flag.contains(crate::flags::IdxFlags::NO_SEQ) && output_needs_ref_seq(mo) {
-            eprintln!("[ERROR] the loaded index has no target sequence; CIGAR, SAM, cs or MD output is unavailable");
+            diagnostic!("[ERROR] the loaded index has no target sequence; CIGAR, SAM, cs or MD output is unavailable");
             let _ = index::split::remove_split_tmps(prefix, n_parts);
             return 1;
         }
@@ -974,13 +950,13 @@ fn run_single_file_split_prefix_streaming(
             {
                 Ok(out) => out,
                 Err(e) => {
-                    eprintln!("[ERROR] failed to create index file {}: {}", out_path, e);
+                    diagnostic!("[ERROR] failed to create index file {}: {}", out_path, e);
                     let _ = index::split::remove_split_tmps(prefix, n_parts);
                     return 1;
                 }
             };
             if let Err(e) = index::io::idx_dump(&mut out, &mi) {
-                eprintln!("[ERROR] failed to write index {}: {}", out_path, e);
+                diagnostic!("[ERROR] failed to write index {}: {}", out_path, e);
                 let _ = index::split::remove_split_tmps(prefix, n_parts);
                 return 1;
             }
@@ -997,9 +973,10 @@ fn run_single_file_split_prefix_streaming(
                 cli.threads,
             )
         }) {
-            eprintln!(
+            diagnostic!(
                 "[ERROR] split-prefix mapping failed for part {}: {}",
-                n_parts, e
+                n_parts,
+                e
             );
             let _ = index::split::remove_split_tmps(prefix, n_parts + 1);
             return 1;
@@ -1008,12 +985,12 @@ fn run_single_file_split_prefix_streaming(
     }
 
     if n_parts == 0 {
-        eprintln!("[ERROR] failed to build index (empty file?)");
+        diagnostic!("[ERROR] failed to build index (empty file?)");
         return 1;
     }
     let mut map_opt = mo.clone();
     options::mapopt_update(&mut map_opt, &merged);
-    let ret = match pipeline::map_file_single_split_disk(
+    let ret = match pipeline::map_file_single_split_disk_to(
         &merged,
         prefix,
         n_parts,
@@ -1022,10 +999,11 @@ fn run_single_file_split_prefix_streaming(
         cli.threads,
         cli.rg.as_deref(),
         args,
+        out,
     ) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("[ERROR] split-prefix merge failed: {}", e);
+            diagnostic!("[ERROR] split-prefix merge failed: {}", e);
             1
         }
     };
@@ -1060,27 +1038,19 @@ fn run_plain_multi_part_mapping(
     mo: &MapOpt,
     is_idx: bool,
     args: &[String],
+    out: &mut dyn Write,
 ) -> i32 {
-    let mut rdr = match index::reader::IdxReader::open(
-        &cli.target,
-        is_idx,
-        io.w as i32,
-        io.k as i32,
-        io.bucket_bits,
-        io.flag,
-        io.mini_batch_size,
-        io.batch_size,
-    ) {
+    let mut rdr = match open_index(cli, io, is_idx, io.batch_size) {
         Ok(rdr) => rdr,
         Err(e) => {
-            eprintln!("[ERROR] failed to open {}: {}", cli.target, e);
+            diagnostic!("[ERROR] failed to open {}: {}", cli.target, e);
             return 1;
         }
     };
 
     if let Some(ref out_path) = cli.dump_index {
         if let Err(e) = std::fs::File::create(out_path) {
-            eprintln!("[ERROR] failed to create index file {}: {}", out_path, e);
+            diagnostic!("[ERROR] failed to create index file {}: {}", out_path, e);
             return 1;
         }
     }
@@ -1088,16 +1058,16 @@ fn run_plain_multi_part_mapping(
     let mut first = match rdr.read_next() {
         Ok(Some(mi)) => mi,
         Ok(None) => {
-            eprintln!("[ERROR] failed to build index (empty file?)");
+            diagnostic!("[ERROR] failed to build index (empty file?)");
             return 1;
         }
         Err(e) => {
-            eprintln!("[ERROR] failed to read index part: {}", e);
+            diagnostic!("[ERROR] failed to read index part: {}", e);
             return 1;
         }
     };
     if first.flag.contains(crate::flags::IdxFlags::NO_SEQ) && output_needs_ref_seq(mo) {
-        eprintln!("[ERROR] the loaded index has no target sequence; CIGAR, SAM, cs or MD output is unavailable");
+        diagnostic!("[ERROR] the loaded index has no target sequence; CIGAR, SAM, cs or MD output is unavailable");
         return 1;
     }
     if dump_streamed_index_part(cli, &first) != 0 {
@@ -1106,7 +1076,7 @@ fn run_plain_multi_part_mapping(
     let mut second = match rdr.read_next() {
         Ok(mi) => mi,
         Err(e) => {
-            eprintln!("[ERROR] failed to read index part: {}", e);
+            diagnostic!("[ERROR] failed to read index part: {}", e);
             return 1;
         }
     };
@@ -1119,41 +1089,43 @@ fn run_plain_multi_part_mapping(
         } else {
             crate::format::sam::write_sam_hdr(&first, cli.rg.as_deref(), args)
         };
-        println!("{}", header);
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        if let Err(e) = writeln!(out, "{}", header).and_then(|_| out.flush()) {
+            diagnostic!("[ERROR] failed to write SAM header: {}", e);
+            return 1;
+        }
         if multi_part {
-            eprintln!("[WARNING] For a multi-part index, no @SQ lines will be outputted. Please use --split-prefix.");
+            diagnostic!("[WARNING] For a multi-part index, no @SQ lines will be outputted. Please use --split-prefix.");
         }
     }
 
     let mut n_parts = 0usize;
-    if map_plain_part(&first, mo, cli) != 0 {
+    if map_plain_part(&first, mo, cli, out) != 0 {
         return 1;
     }
     n_parts += 1;
     while let Some(mut mi) = second {
         if mi.flag.contains(crate::flags::IdxFlags::NO_SEQ) && output_needs_ref_seq(mo) {
-            eprintln!("[ERROR] the loaded index has no target sequence; CIGAR, SAM, cs or MD output is unavailable");
+            diagnostic!("[ERROR] the loaded index has no target sequence; CIGAR, SAM, cs or MD output is unavailable");
             return 1;
         }
         if dump_streamed_index_part(cli, &mi) != 0 {
             return 1;
         }
         apply_runtime_index_annotations(&mut mi, cli);
-        if map_plain_part(&mi, mo, cli) != 0 {
+        if map_plain_part(&mi, mo, cli, out) != 0 {
             return 1;
         }
         n_parts += 1;
         second = match rdr.read_next() {
             Ok(mi) => mi,
             Err(e) => {
-                eprintln!("[ERROR] failed to read index part: {}", e);
+                diagnostic!("[ERROR] failed to read index part: {}", e);
                 return 1;
             }
         };
     }
     if n_parts == 0 {
-        eprintln!("[ERROR] failed to build index (empty file?)");
+        diagnostic!("[ERROR] failed to build index (empty file?)");
         return 1;
     }
     0
@@ -1170,78 +1142,84 @@ fn dump_streamed_index_part(cli: &Cli, mi: &MmIdx) -> i32 {
     {
         Ok(out) => out,
         Err(e) => {
-            eprintln!("[ERROR] failed to create index file {}: {}", out_path, e);
+            diagnostic!("[ERROR] failed to create index file {}: {}", out_path, e);
             return 1;
         }
     };
     if let Err(e) = index::io::idx_dump(&mut out, mi) {
-        eprintln!("[ERROR] failed to write index {}: {}", out_path, e);
+        diagnostic!("[ERROR] failed to write index {}: {}", out_path, e);
         return 1;
     }
     0
 }
 
-fn map_plain_part(mi: &MmIdx, mo: &MapOpt, cli: &Cli) -> i32 {
+fn map_plain_part(mi: &MmIdx, mo: &MapOpt, cli: &Cli, out: &mut dyn Write) -> i32 {
     let mut part_opt = mo.clone();
     options::mapopt_update(&mut part_opt, mi);
     match query_dispatch(cli.query.len(), &part_opt) {
         QueryDispatch::MultiFileFragment => {
-            eprintln!(
+            diagnostic!(
                 "[M::main] mapping fragment files: {}",
                 cli.query.join(" + ")
             );
             let result = if part_opt.flag.contains(MapFlags::OUT_SAM) {
-                pipeline::map_files_frag_sam_no_hdr(
+                pipeline::map_files_frag_sam_to(
                     mi,
                     &part_opt,
                     &cli.query,
                     cli.threads,
                     cli.rg.as_deref(),
+                    None,
+                    out,
                 )
             } else {
-                pipeline::map_files_frag_paf(mi, &part_opt, &cli.query, cli.threads)
+                pipeline::map_files_frag_paf_to(mi, &part_opt, &cli.query, cli.threads, out)
             };
             if let Err(e) = result {
-                eprintln!("[ERROR] fragment mapping failed: {}", e);
+                diagnostic!("[ERROR] fragment mapping failed: {}", e);
                 return 1;
             }
         }
         QueryDispatch::FragmentGrouped => {
             for qpath in &cli.query {
-                eprintln!("[M::main] mapping {}", qpath);
+                diagnostic!("[M::main] mapping {}", qpath);
                 let result = if part_opt.flag.contains(MapFlags::OUT_SAM) {
-                    pipeline::map_file_frag_sam_no_hdr(
+                    pipeline::map_file_frag_sam_to(
                         mi,
                         &part_opt,
                         qpath,
                         cli.threads,
                         cli.rg.as_deref(),
+                        None,
+                        out,
                     )
                 } else {
-                    pipeline::map_file_frag_paf(mi, &part_opt, qpath, cli.threads)
+                    pipeline::map_file_frag_paf_to(mi, &part_opt, qpath, cli.threads, out)
                 };
                 if let Err(e) = result {
-                    eprintln!("[ERROR] fragment mapping failed: {}", e);
+                    diagnostic!("[ERROR] fragment mapping failed: {}", e);
                     return 1;
                 }
             }
         }
         QueryDispatch::IndependentSingle => {
             for qpath in &cli.query {
-                eprintln!("[M::main] mapping {}", qpath);
+                diagnostic!("[M::main] mapping {}", qpath);
                 let result = if part_opt.flag.contains(MapFlags::OUT_SAM) {
-                    pipeline::map_file_sam_no_hdr(
+                    pipeline::map_file_sam_to(
                         mi,
                         &part_opt,
                         qpath,
                         cli.threads,
                         cli.rg.as_deref(),
+                        None,
+                        out,
                     )
                 } else {
-                    pipeline::map_file_paf(mi, &part_opt, qpath, cli.threads)
+                    pipeline::map_file_paf_to(mi, &part_opt, qpath, cli.threads, out)
                 };
                 if let Err(e) = result {
-                    eprintln!("[ERROR] mapping failed: {}", e);
+                    diagnostic!("[ERROR] mapping failed: {}", e);
                     return 1;
                 }
             }
@@ -1253,29 +1231,30 @@ fn map_plain_part(mi: &MmIdx, mo: &MapOpt, cli: &Cli) -> i32 {
 fn apply_runtime_index_annotations(mi: &mut MmIdx, cli: &Cli) {
     if let Some(ref junc_path) = cli.junc_bed {
         match crate::junc::read_junc_bed(mi, junc_path) {
-            Ok(n) => eprintln!("[M::main] loaded {} junctions from {}", n, junc_path),
-            Err(e) => eprintln!("[WARNING] failed to read junctions: {}", e),
+            Ok(n) => diagnostic!("[M::main] loaded {} junctions from {}", n, junc_path),
+            Err(e) => diagnostic!("[WARNING] failed to read junctions: {}", e),
         }
     }
     if let Some(ref jump_path) = cli.jump_bed {
         match crate::junc::read_jump_bed(mi, jump_path, crate::junc::JUNC_ANNO, -1) {
-            Ok(n) => eprintln!("[M::main] loaded {} jump edges from {}", n, jump_path),
-            Err(e) => eprintln!("[WARNING] failed to read jump BED: {}", e),
+            Ok(n) => diagnostic!("[M::main] loaded {} jump edges from {}", n, jump_path),
+            Err(e) => diagnostic!("[WARNING] failed to read jump BED: {}", e),
         }
     }
     if let Some(ref pass1_path) = cli.pass1_bed {
         match crate::junc::read_jump_bed(mi, pass1_path, crate::junc::JUNC_MISC, 5) {
-            Ok(n) => eprintln!(
+            Ok(n) => diagnostic!(
                 "[M::main] loaded {} pass-1 jump edges from {}",
-                n, pass1_path
+                n,
+                pass1_path
             ),
-            Err(e) => eprintln!("[WARNING] failed to read pass-1 jump BED: {}", e),
+            Err(e) => diagnostic!("[WARNING] failed to read pass-1 jump BED: {}", e),
         }
     }
     if let Some(ref alt_path) = cli.alt {
         match mi.read_alt_file(alt_path) {
-            Ok(n) => eprintln!("[M::main] found {} ALT contigs", n),
-            Err(e) => eprintln!("[WARNING] failed to read ALT contigs: {}", e),
+            Ok(n) => diagnostic!("[M::main] found {} ALT contigs", n),
+            Err(e) => diagnostic!("[WARNING] failed to read ALT contigs: {}", e),
         }
     }
 }
@@ -1388,6 +1367,9 @@ fn apply_cli_options(
     }
     if let Some(ref min_dp_score) = cli.min_dp_score {
         mo.min_dp_max = parse_atoi_i32(min_dp_score);
+    }
+    if cli.strict_fastq {
+        mo.flag |= MapFlags::STRICT_FASTQ;
     }
     if cli.two_io_threads {
         mo.flag |= MapFlags::TWO_IO_THREADS;
@@ -1835,7 +1817,7 @@ fn apply_ordered_pairing(state: &mut OrderSensitiveState, value: &str) {
 
 fn apply_post_check_options(old_best_n: i32, mo: &mut MapOpt) {
     if mo.best_n == 0 {
-        eprintln!(
+        diagnostic!(
             "[WARNING]\x1b[1;31m changed '-N 0' to '-N {} --secondary=no'.\x1b[0m",
             old_best_n
         );
@@ -1947,7 +1929,7 @@ fn apply_yes_or_no(mo: &mut MapOpt, flag: MapFlags, option: &str, arg: &str, yes
     match (arg, yes_sets_flag) {
         ("yes" | "y", true) | ("no" | "n", false) => mo.flag |= flag,
         ("no" | "n", true) | ("yes" | "y", false) => mo.flag.remove(flag),
-        _ => eprintln!("[WARNING] option '{}' only accepts 'yes' or 'no'.", option),
+        _ => diagnostic!("[WARNING] option '{}' only accepts 'yes' or 'no'.", option),
     }
 }
 

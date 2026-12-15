@@ -18,6 +18,7 @@ pub struct BseqFile {
     /// Stashed header line for FASTA multi-line reading.
     stashed_header: Option<Vec<u8>>,
     eof: bool,
+    strict_fastq: bool,
 }
 
 impl BseqFile {
@@ -35,7 +36,7 @@ impl BseqFile {
         let mut reader = io::BufReader::with_capacity(1 << 20, file);
 
         // kseq_read() skips bytes until the first FASTA/FASTQ header marker.
-        let stashed_header = read_next_header(&mut reader)?;
+        let stashed_header = read_next_header(&mut reader, false)?;
         let eof = stashed_header.is_none();
 
         Ok(Self {
@@ -43,7 +44,15 @@ impl BseqFile {
             line_buf: Vec::with_capacity(1024),
             stashed_header,
             eof,
+            strict_fastq: false,
         })
+    }
+
+    /// Require a quality section of matching length for each `@` record.
+    /// Report malformed qualities as [io::ErrorKind::InvalidData], even when
+    /// discarding qualities. By default the reader follows kseq's EOF behavior.
+    pub fn set_strict_fastq(&mut self, strict: bool) {
+        self.strict_fastq = strict;
     }
 
     /// Read a line from the reader into self.line_buf.
@@ -67,7 +76,7 @@ impl BseqFile {
         let header = match self.stashed_header.take() {
             Some(h) => h,
             None => {
-                let Some(h) = read_next_header(&mut self.reader)? else {
+                let Some(h) = read_next_header(&mut self.reader, self.strict_fastq)? else {
                     self.eof = true;
                     return Ok(None);
                 };
@@ -109,17 +118,28 @@ impl BseqFile {
         }
         u_to_t(&mut seq);
 
+        if self.strict_fastq && header.starts_with(b"@") && !has_qual {
+            self.eof = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("missing FASTQ quality section for '{name}'"),
+            ));
+        }
+
         let mut qual = Vec::new();
         if has_qual {
             // Quality may be wrapped. kseq keeps reading quality lines until
             // the sequence length is met, then rejects length mismatch.
             let mut qual_len = 0usize;
-            while qual_len < seq.len() {
+            // Even an empty strict record must have one (empty) quality line.
+            let mut needs_line = self.strict_fastq;
+            while needs_line || qual_len < seq.len() {
                 let n = self.read_line()?;
                 if n == 0 {
                     self.eof = true;
                     break;
                 }
+                needs_line = false;
                 let line = trim_line_ending(&self.line_buf);
                 qual_len += line.len();
                 if with_qual {
@@ -132,8 +152,20 @@ impl BseqFile {
             // kseq_read stops; mm_bseq_read drops the partial record and
             // emits a warning. Matching that behavior is required for output
             // parity with C on truncated FASTQs.
-            if qual_len != seq.len() {
-                eprintln!(
+            if needs_line || qual_len != seq.len() {
+                self.eof = true;
+                if self.strict_fastq {
+                    let reason = if needs_line {
+                        format!("missing FASTQ quality line for '{name}'")
+                    } else {
+                        format!(
+                            "FASTQ quality length for '{name}' is {qual_len}, expected {}",
+                            seq.len()
+                        )
+                    };
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+                }
+                diagnostic!(
                     "[WARNING] failed to parse the FASTA/FASTQ record{}. Continue anyway.",
                     if name.is_empty() {
                         String::new()
@@ -141,7 +173,6 @@ impl BseqFile {
                         format!(" next to '{}'", name)
                     }
                 );
-                self.eof = true;
                 return Ok(None);
             }
             if !with_qual {
@@ -187,13 +218,24 @@ impl BseqFile {
     }
 }
 
-fn read_next_header<R: BufRead + ?Sized>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+fn read_next_header<R: BufRead + ?Sized>(
+    reader: &mut R,
+    strict: bool,
+) -> io::Result<Option<Vec<u8>>> {
     let mut line = Vec::with_capacity(1024);
     loop {
         line.clear();
         let n = reader.read_until(b'\n', &mut line)?;
         if n == 0 {
             return Ok(None);
+        }
+        // With strict qualities, a completed record must be followed by
+        // another header or EOF. Do not skip an extra wrapped quality line.
+        if strict && !trim_line_ending(&line).is_empty() && !matches!(line[0], b'>' | b'@') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected data after FASTQ qualities",
+            ));
         }
         if let Some(pos) = line.iter().position(|&b| b == b'>' || b == b'@') {
             return Ok(Some(trim_line_ending(&line[pos..]).to_vec()));
@@ -405,6 +447,50 @@ mod tests {
         assert_eq!(batch.len(), 2); // 4 + 4 >= 5, stops after 2
         assert_eq!(batch[0].name, "s1");
         assert_eq!(batch[1].name, "s2");
+    }
+
+    #[test]
+    fn strict_fastq_rejects_missing_short_and_long_qualities() {
+        for contents in [
+            "@bad\nXX\n",
+            "@bad\nXX\n+\n",
+            "@bad\nXX\n+\n!",
+            "@bad\nXX\n+\n!!!\n",
+            "@bad\n\n+\n",
+        ] {
+            let file = write_temp_file(contents.as_bytes());
+            for keep in [false, true] {
+                let mut reader = BseqFile::open(file.path().to_str().unwrap()).unwrap();
+                reader.set_strict_fastq(true);
+                let err = reader.read_record_with_qual(keep).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(err.to_string().contains("bad"));
+                assert!(reader.is_eof());
+            }
+        }
+    }
+
+    #[test]
+    fn strict_fastq_rejects_extra_lines_after_complete_qualities() {
+        let file = write_temp_file(b"@a\nXX\n+\n!!\n!\n@b\nX\n+\n?\n");
+        let path = file.path().to_str().unwrap();
+        let mut reader = BseqFile::open(path).unwrap();
+        reader.set_strict_fastq(true);
+        let error = reader.read_batch(100, false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        let mut legacy = BseqFile::open(path).unwrap();
+        assert_eq!(legacy.read_batch(100, false).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn strict_fastq_accepts_fasta_and_wrapped_qualities() {
+        let file = write_temp_file(b">a\nXX\n@b\r\nXX\r\n+\r\n!\r\n@\r\n@c\n\n+\n\n");
+        let mut reader = BseqFile::open(file.path().to_str().unwrap()).unwrap();
+        reader.set_strict_fastq(true);
+        let batch = reader.read_batch(100, true).unwrap();
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[1].qual, b"!@");
     }
 
     #[test]

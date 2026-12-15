@@ -52,6 +52,13 @@ impl IdxReader {
         })
     }
 
+    /// Apply strict FASTQ quality checking to sequence inputs only.
+    pub fn set_strict_fastq(&mut self, strict: bool) {
+        if let IdxReaderInner::Sequence { fp, .. } = &mut self.inner {
+            fp.set_strict_fastq(strict);
+        }
+    }
+
     pub fn read_next(&mut self) -> io::Result<Option<MmIdx>> {
         let mut mi = match &mut self.inner {
             IdxReaderInner::Index(reader) => idx_io::idx_load_buf(reader)?,
